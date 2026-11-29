@@ -11,6 +11,12 @@ type Column<T> = {
   text?: (row: T) => string
 }
 
+type RowSelection<T extends { id: string }> = {
+  selectedIds: ReadonlySet<string>
+  selectedRows: T[]
+  onChange: (rows: T[]) => void
+}
+
 export function RecordPage<T extends { id: string }>({
   title,
   description,
@@ -20,6 +26,7 @@ export function RecordPage<T extends { id: string }>({
   empty,
   columns,
   banner,
+  selection,
 }: {
   title: string
   description: string
@@ -29,10 +36,17 @@ export function RecordPage<T extends { id: string }>({
   empty: string
   columns: Column<T>[]
   banner?: (reload: () => void) => ReactNode
+  selection?: RowSelection<T>
 }) {
   const query = useApi<ListResponse<T>>(path)
   const items = query.data?.items ?? []
   const fixed = columns.some((column) => column.width)
+  const allSelected = items.length > 0 && items.every((row) => selection?.selectedIds.has(row.id))
+
+  function updateSelection(nextIds: Set<string>) {
+    if (!selection) return
+    selection.onChange(items.filter((row) => nextIds.has(row.id)))
+  }
 
   return (
     <div className="mx-auto max-w-6xl">
@@ -51,6 +65,23 @@ export function RecordPage<T extends { id: string }>({
               <caption className="sr-only">{title}</caption>
               <thead className="bg-paper/70 text-muted">
                 <tr>
+                  {selection && (
+                    <th scope="col" className="w-10 px-3 py-3">
+                      <input
+                        type="checkbox"
+                        aria-label="Select all records"
+                        checked={allSelected}
+                        onChange={(event) => {
+                          const next = new Set(selection.selectedIds)
+                          for (const row of items) {
+                            if (event.target.checked) next.add(row.id)
+                            else next.delete(row.id)
+                          }
+                          updateSelection(next)
+                        }}
+                      />
+                    </th>
+                  )}
                   {columns.map((column) => (
                     <th key={column.header} scope="col" className={`px-4 py-3 font-medium ${column.width ?? ''}`}>
                       {column.header}
@@ -61,13 +92,28 @@ export function RecordPage<T extends { id: string }>({
               <tbody>
                 {!query.loading && items.length === 0 && (
                   <tr>
-                    <td colSpan={columns.length} className="px-4 py-10 text-sm leading-relaxed text-muted">
+                    <td colSpan={columns.length + (selection ? 1 : 0)} className="px-4 py-10 text-sm leading-relaxed text-muted">
                       {empty}
                     </td>
                   </tr>
                 )}
                 {items.map((row) => (
                   <tr key={row.id} className="border-t border-line">
+                    {selection && (
+                      <td className="px-3 py-3 align-middle">
+                        <input
+                          type="checkbox"
+                          aria-label={`Select ${row.id}`}
+                          checked={selection.selectedIds.has(row.id)}
+                          onChange={(event) => {
+                            const next = new Set(selection.selectedIds)
+                            if (event.target.checked) next.add(row.id)
+                            else next.delete(row.id)
+                            updateSelection(next)
+                          }}
+                        />
+                      </td>
+                    )}
                     {columns.map((column) => (
                       <td
                         key={column.header}

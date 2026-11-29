@@ -65,8 +65,8 @@ export type OrgSummary = {
   credits?: number | null
   storage?: { used_bytes: number | null; quota_bytes: number | null } | null
   totals?: { groups: number; items: number; views: number; hosted_services: number; invitations: number }
-  userTypes?: { name: string; assigned_count: number | null; purchased_seats: number | null }[]
-  roles?: { name: string; member_count: number | null }[]
+  userTypes?: { id: string; name: string; assigned_count: number | null; purchased_seats: number | null }[]
+  roles?: { id: string; name: string; member_count: number | null }[]
   licenses?: { license_name: string; license_kind: string; assigned_count: number | null }[]
   changes?: ChangeRow[]
   health?: {
@@ -106,6 +106,7 @@ export type UserRow = {
   last_login_at: string | null
   activity_status: 'active' | 'inactive' | 'never_logged_in' | 'unknown'
   items_owned: number
+  owned_groups: { group_id: string; title: string }[]
   portal_url: string
 }
 

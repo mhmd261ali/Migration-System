@@ -258,7 +258,7 @@ export function OrganizationPanel({ portal, refresh }: { portal: string; refresh
               </summary>
               <ul className="mt-2 space-y-1">
                 {gaps.map((gap) => (
-                  <li key={gap.section}>
+                  <li key={`${gap.section}:${gap.error}`}>
                     <span className="font-mono">{gap.section}</span> · {gap.error.slice(0, 160)}
                   </li>
                 ))}

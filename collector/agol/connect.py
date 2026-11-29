@@ -4,6 +4,10 @@ import os
 from pathlib import Path
 
 
+class ArcGISAuthenticationError(RuntimeError):
+    """The portal rejected the supplied ArcGIS credentials."""
+
+
 # Read .env into the environment when those keys are not already set.
 def _load_env():
     env_path = Path(__file__).resolve().parents[1] / ".env"
@@ -54,11 +58,21 @@ def connect_with(url, username, password):
     import warnings
 
     warnings.filterwarnings("ignore")
+    from arcgis.auth._error import ArcGISLoginError
     from arcgis.gis import GIS
 
-    gis = GIS(url, username, password)
+    try:
+        gis = GIS(url, username, password)
+    except ArcGISLoginError as exc:
+        raise ArcGISAuthenticationError("Sign-in failed for this portal.") from exc
+    except ValueError as exc:
+        message = str(exc).lower()
+        if "invalid username or password" in message or "too many invalid attempts" in message:
+            raise ArcGISAuthenticationError("Sign-in failed for this portal.") from exc
+        raise
+
     if gis.users.me is None:
-        raise RuntimeError("Sign-in failed for this portal.")
+        raise ArcGISAuthenticationError("Sign-in failed for this portal.")
     return gis
 
 

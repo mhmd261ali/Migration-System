@@ -1,6 +1,6 @@
-import { type FormEvent, useState } from 'react'
+import { type FormEvent, useEffect, useState } from 'react'
 import { Link, useSearchParams } from 'react-router-dom'
-import { api } from '../api'
+import { api, useApi } from '../api'
 import { StatusPill } from '../components/ui'
 import { blank, formatWhen } from '../format'
 import type {
@@ -15,13 +15,16 @@ import { DependencyDialog } from './DependencyDialog'
 import { DeleteConfirmationDialog, type DeleteAccess } from './DeleteConfirmationDialog'
 import { EditItemDialog } from './EditItemDialog'
 import { RecordPage } from './RecordPage'
+import { UserManagementDialog } from './UserManagementDialog'
 
 const userFilters = [
   { status: '', label: 'All users' },
+  { status: 'active', label: 'Active' },
   { status: 'attention', label: 'Inactive or disabled' },
   { status: 'inactive', label: 'Inactive' },
   { status: 'never_logged_in', label: 'Never logged in' },
   { status: 'disabled', label: 'Disabled' },
+  { status: 'enabled', label: 'Enabled' },
 ]
 
 const groupFilters = [
@@ -121,6 +124,26 @@ function useFilter(path: string, filters: Filter[], sorts?: Filter[]) {
 
 export function UsersOverview() {
   const { active, path, bar } = useFilter('/users', userFilters)
+  const [params] = useSearchParams()
+  const [dialog, setDialog] = useState<{
+    mode: 'manage' | 'delete' | 'create' | 'invite' | 'invitations' | 'bulkStatus'
+    user?: UserRow
+    users?: UserRow[]
+    portalUrl?: string
+  }>()
+  const [selectedUsers, setSelectedUsers] = useState<UserRow[]>([])
+  const connections = useApi<{ items: ConnectionRow[] }>('/connections')
+  const selectedConnectionId = localStorage.getItem('migration.portal')
+  const selectedConnection = connections.data?.items.find((connection) => connection.id === selectedConnectionId)
+    ?? connections.data?.items[0]
+  const portal = params.get('portal') ?? selectedConnection?.portal_url ?? ''
+  const selectedPortal = selectedUsers[0]?.portal_url
+  const oneSelectedPortal = selectedUsers.every((user) => user.portal_url === selectedPortal)
+
+  useEffect(() => {
+    setSelectedUsers([])
+  }, [path])
+
   return (
     <RecordPage<UserRow>
       title={active.status ? `Users Overview · ${active.label}` : 'Users Overview'}
@@ -129,21 +152,99 @@ export function UsersOverview() {
       singular="user"
       plural="users"
       empty={active.status ? 'No users match this filter.' : 'No users recorded yet.'}
-      banner={() => bar}
+      selection={{
+        selectedIds: new Set(selectedUsers.map((user) => user.id)),
+        selectedRows: selectedUsers,
+        onChange: setSelectedUsers,
+      }}
+      banner={(reload) => (
+        <>
+          {bar}
+          <div className="mb-4 flex flex-wrap gap-2">
+            <button type="button" onClick={() => setDialog({ mode: 'create' })} className="rounded-lg border border-line px-3 py-2 text-sm font-medium text-ink hover:border-teal hover:text-teal">
+              Create user
+            </button>
+            <button type="button" onClick={() => setDialog({ mode: 'invite' })} className="rounded-lg border border-line px-3 py-2 text-sm font-medium text-ink hover:border-teal hover:text-teal">
+              Invite users
+            </button>
+            <button type="button" onClick={() => setDialog({ mode: 'invitations' })} className="rounded-lg border border-line px-3 py-2 text-sm font-medium text-ink hover:border-teal hover:text-teal">
+              Manage invitations
+            </button>
+            <button
+              type="button"
+              disabled={!selectedUsers.length || !oneSelectedPortal}
+              onClick={() => setDialog({ mode: 'bulkStatus', users: selectedUsers, portalUrl: selectedPortal })}
+              title={selectedUsers.length ? 'Choose Enable or Disable for the selected users' : 'Select users with the row checkboxes first'}
+              className="rounded-lg border border-line px-3 py-2 text-sm font-medium text-ink hover:border-teal hover:text-teal disabled:opacity-50"
+            >
+              Enable / disable selected ({selectedUsers.length})
+            </button>
+            {!selectedUsers.length && <span className="text-xs text-muted">Select rows with the checkboxes to enable bulk status changes.</span>}
+          </div>
+          {selectedUsers.length > 0 && !oneSelectedPortal && (
+            <p role="status" className="mb-3 text-sm text-muted">Bulk status changes require selecting users from one portal.</p>
+          )}
+          {dialog && (
+            <UserManagementDialog
+              mode={dialog.mode}
+              user={dialog.user}
+              users={dialog.users}
+              portalUrl={dialog.portalUrl ?? portal}
+              onClose={() => setDialog(undefined)}
+              onChanged={() => {
+                reload()
+                if (dialog.mode === 'bulkStatus') setSelectedUsers([])
+              }}
+            />
+          )}
+        </>
+      )}
       columns={[
-        { header: 'Name', width: 'w-[20%]', cell: (row) => row.full_name, text: (row) => row.full_name },
+        { header: 'Name', width: 'w-[11%]', cell: (row) => row.full_name, text: (row) => row.full_name },
         {
           header: 'Username',
-          width: 'w-[16%]',
+          width: 'w-[11%]',
           cell: (row) => <span className="font-mono text-[13px]">{row.username}</span>,
           text: (row) => row.username,
         },
-        { header: 'User type', width: 'w-[14%]', cell: (row) => blank(row.user_type), text: (row) => blank(row.user_type) },
-        { header: 'Role', width: 'w-[14%]', cell: (row) => blank(row.role_name), text: (row) => blank(row.role_name) },
-        { header: 'Last login', width: 'w-[13%]', cell: (row) => formatWhen(row.last_login_at) },
-        { header: 'Activity', width: 'w-[10%]', cell: (row) => activityLabel(row.activity_status) },
-        { header: 'Items', width: 'w-[6%]', cell: (row) => row.items_owned },
-        { header: 'Status', width: 'w-[7%]', cell: (row) => <StatusPill value={row.disabled ? 'disabled' : 'active'} /> },
+        { header: 'User type', width: 'w-[9%]', cell: (row) => blank(row.user_type), text: (row) => blank(row.user_type) },
+        { header: 'Role', width: 'w-[9%]', cell: (row) => blank(row.role_name), text: (row) => blank(row.role_name) },
+        { header: 'Last login', width: 'w-[9%]', cell: (row) => formatWhen(row.last_login_at) },
+        { header: 'Activity', width: 'w-[8%]', cell: (row) => activityLabel(row.activity_status) },
+        { header: 'Items', width: 'w-[4%]', cell: (row) => row.items_owned },
+        {
+          header: 'Owned groups',
+          width: 'w-[16%]',
+          cell: (row) => row.owned_groups.length ? (
+            <span title={row.owned_groups.map((group) => group.title).join(', ')}>
+              {row.owned_groups.length} · {row.owned_groups.map((group) => group.title).join(', ')}
+            </span>
+          ) : '0',
+          text: (row) => `${row.owned_groups.length} · ${row.owned_groups.map((group) => group.title).join(', ')}`,
+        },
+        { header: 'Status', width: 'w-[6%]', cell: (row) => <StatusPill value={row.disabled ? 'disabled' : 'active'} /> },
+        {
+          header: 'Actions',
+          width: 'w-[17%]',
+          cell: (row) => (
+            <div className="flex flex-wrap gap-1">
+              <button
+                type="button"
+                onClick={() => setDialog({ mode: 'manage', user: row })}
+                className="rounded-md border border-teal px-2 py-1 text-xs font-medium text-teal transition hover:bg-teal hover:text-white"
+              >
+                Manage
+              </button>
+              <button
+                type="button"
+                onClick={() => setDialog({ mode: 'delete', user: row })}
+                className="rounded-md border border-danger px-2 py-1 text-xs font-medium text-danger transition hover:bg-danger hover:text-white"
+              >
+                Delete
+              </button>
+            </div>
+          ),
+        },
       ]}
     />
   )

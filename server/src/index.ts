@@ -14,7 +14,7 @@ import {
   type EditItemChanges,
 } from './agol.js'
 import { requireAuth } from './auth.js'
-import { recoverRuns, runReport, startCollection } from './collector.js'
+import { recoverRuns, runReport, runUserOperation, startCollection, UserOperationError } from './collector.js'
 import { databaseStatus, ensureOrganization, pool, prepareDatabase } from './db.js'
 import { env } from './env.js'
 import { identityStatus, prepareKeycloak } from './keycloak.js'
@@ -163,12 +163,12 @@ app.get('/api/organizations/summary', requireAuth, asyncRoute(async (req, res) =
         [id],
       ),
       pool.query(
-        `select name, assigned_count, purchased_seats from user_types
+        `select user_type_id as id, name, assigned_count, purchased_seats from user_types
          where org_id = $1 order by assigned_count desc nulls last, name`,
         [id],
       ),
       pool.query(
-        `select name, member_count from roles
+        `select role_id as id, name, member_count from roles
          where org_id = $1 order by member_count desc nulls last, name`,
         [id],
       ),
@@ -327,9 +327,11 @@ app.get('/api/organizations/report.xlsx', requireAuth, asyncRoute(async (req, re
 
 const userFilters: Record<string, string> = {
   attention: `(u.activity_status in ('inactive', 'never_logged_in') or u.disabled)`,
+  active: `u.activity_status = 'active'`,
   inactive: `u.activity_status = 'inactive'`,
   never_logged_in: `u.activity_status = 'never_logged_in'`,
   disabled: `u.disabled`,
+  enabled: `not u.disabled`,
 }
 
 app.get('/api/users', requireAuth, asyncRoute(async (req, res) => {
@@ -346,26 +348,124 @@ app.get('/api/users', requireAuth, asyncRoute(async (req, res) => {
     params.push(org.org_id)
     where.push(`u.org_id = $${params.length}`)
   }
+  const compact = req.query.compact === 'true'
+  const ownedGroupsProjection = compact ? '' : `,
+       coalesce((
+         select json_agg(json_build_object('group_id', g.group_id, 'title', g.title) order by g.title)
+         from v_groups g
+         where g.org_id = u.org_id and g.owner = u.username
+       ), '[]'::json) as owned_groups`
+  const whereSql = where.length ? `where ${where.join(' and ')}` : ''
   const result = await pool.query(
     `select
        (u.org_id::text || ':' || u.username) as id,
        u.org_id,
        u.username,
        coalesce(u.full_name, u.username) as full_name,
-       u.user_type,
+       ${compact ? '' : `u.user_type,
        u.role_name,
        u.disabled,
        u.last_login_at,
        u.activity_status,
-       u.items_owned,
+       u.items_owned`}
+       ${compact ? '' : `${ownedGroupsProjection},`}
        o.url as portal_url
      from v_users u
      join organizations o on o.org_id = u.org_id
-     ${where.length ? `where ${where.join(' and ')}` : ''}
-     order by coalesce(u.full_name, u.username) asc`,
+     ${whereSql}
+     order by coalesce(u.full_name, u.username) asc, u.username asc, u.org_id asc`,
     params,
   )
   res.json({ items: result.rows })
+}))
+
+const userOperations = new Set([
+  'get_user_defaults',
+  'get_user_deletion_inventory',
+  'get_all_users',
+  'get_user_inventory',
+  'get_disabled_users',
+  'get_enabled_users',
+  'check_user_exists',
+  'get_active_users',
+  'get_inactive_users',
+  'enable_user',
+  'disable_user',
+  'create_user',
+  'invite_user',
+  'get_user_invitations',
+  'update_user',
+  'get_user_folder',
+  'create_user_folder',
+  'reassign_user_item',
+  'reassign_user_content',
+  'delete_user',
+  'delete_user_invitation',
+])
+
+app.post('/api/users/operation', requireAuth, asyncRoute(async (req, res) => {
+  const portalUrl = readPortalUrl(req.body?.portal_url)
+  const password = req.body?.password
+  const operation = req.body?.operation
+  const args = req.body?.args ?? {}
+  if (!portalUrl || typeof password !== 'string' || !password) {
+    res.status(400).json({ error: 'A valid portal URL and ArcGIS password are required.' })
+    return
+  }
+  if (typeof operation !== 'string' || !userOperations.has(operation)) {
+    res.status(400).json({ error: 'Unknown user operation.' })
+    return
+  }
+  if (!isRecord(args)) {
+    res.status(400).json({ error: 'Operation arguments must be an object.' })
+    return
+  }
+  if (operation === 'reassign_user_content') {
+    const containsDeleteAction = (value: unknown) =>
+      isRecord(value) && Object.values(value).some((entry) => isRecord(entry) && entry.action === 'delete')
+    if (containsDeleteAction(args.item_actions)) {
+      res.status(400).json({ error: 'Delete owned items through the existing dependency-aware item deletion dialog.' })
+      return
+    }
+    if (containsDeleteAction(args.group_actions)) {
+      res.status(400).json({ error: 'Group deletion is not implemented; only group reassignment is available.' })
+      return
+    }
+  }
+
+  const found = await pool.query<{ url: string; username: string | null }>(
+    `select o.url, coalesce(
+       (select signed_in_username from report_runs
+        where org_id = o.org_id and status = 'succeeded'
+        order by started_at desc limit 1),
+       c.username
+     ) as username
+     from organizations o
+     left join connections c on c.id = o.connection_id
+     where o.url = $1`,
+    [portalUrl],
+  )
+  const connection = found.rows[0]
+  if (!connection?.username) {
+    res.status(404).json({ error: 'The ArcGIS account for this portal is unavailable.' })
+    return
+  }
+
+  try {
+    const result = await runUserOperation({
+      portalUrl,
+      username: connection.username,
+      password,
+      operation,
+      args,
+    })
+    res.json(result)
+  } catch (error) {
+    const statusCode = error instanceof UserOperationError ? error.statusCode : 502
+    res.status(statusCode).json({
+      error: error instanceof Error ? error.message : 'The ArcGIS user operation failed.',
+    })
+  }
 }))
 
 const groupFilters: Record<string, string> = {
@@ -600,8 +700,14 @@ app.post('/api/content/delete', requireAuth, asyncRoute(async (req, res) => {
   const password = typeof req.body?.password === 'string' ? req.body.password : undefined
   const action = req.body?.action
   const itemId = req.body?.item_id
+  const expectedOwner = req.body?.expected_owner
   if (!portalUrl || (req.body?.password !== undefined && typeof req.body.password !== 'string')) {
     res.status(400).json({ error: 'A valid portal URL is required.' })
+    return
+  }
+  if (expectedOwner !== undefined &&
+      (typeof expectedOwner !== 'string' || !expectedOwner.trim() || expectedOwner.length > 255)) {
+    res.status(400).json({ error: 'A valid expected item owner is required.' })
     return
   }
   if (action !== 'access' && action !== 'preview' && action !== 'delete') {
@@ -657,13 +763,16 @@ app.post('/api/content/delete', requireAuth, asyncRoute(async (req, res) => {
 
     if (action === 'access') {
       const live = await getLiveItem(portalUrl, token, env.webOrigin, itemId)
-      const allowed = live !== null &&
+      const ownerMatches = !expectedOwner || live?.owner.toLowerCase() === expectedOwner.trim().toLowerCase()
+      const allowed = live !== null && ownerMatches &&
         (live.owner.toLowerCase() === user.username.toLowerCase() || canAdminDelete(user.privileges))
       const access = {
         item_id: itemId,
         allowed,
         protected: live?.protected ?? null,
-        reason: permissionReason(live, user.username, user.privileges),
+        reason: !ownerMatches
+          ? 'The item is no longer owned by this user. Refresh the user inventory before continuing.'
+          : permissionReason(live, user.username, user.privileges),
         can_view_notification_summary: canViewNotificationSummary,
       }
       res.json({ org_id: org.org_id, access })
@@ -700,6 +809,13 @@ app.post('/api/content/delete', requireAuth, asyncRoute(async (req, res) => {
     }
     const dependencyRows: { id: string; title: string | null; type: string | null }[] = dependencyResult
     const dependencyIds = dependencyRows.map((row) => row.id)
+    const loadItem = async (id: string) => {
+      const live = await getLiveItem(portalUrl, token, env.webOrigin, id)
+      if (id === itemId && expectedOwner && live?.owner.toLowerCase() !== expectedOwner.trim().toLowerCase()) {
+        return null
+      }
+      return live
+    }
     if (action === 'preview') {
       const preview = await previewDependencies({
         dependencyIds,
@@ -707,7 +823,7 @@ app.post('/api/content/delete', requireAuth, asyncRoute(async (req, res) => {
         types,
         username: user.username,
         privileges: user.privileges,
-        load: (id) => getLiveItem(portalUrl, token, env.webOrigin, id),
+        load: loadItem,
       })
       res.json(preview)
       return
@@ -752,7 +868,7 @@ app.post('/api/content/delete', requireAuth, asyncRoute(async (req, res) => {
       privileges: user.privileges,
       dependencyIds,
       titles,
-      load: (id) => getLiveItem(portalUrl, token, env.webOrigin, id),
+      load: loadItem,
       remove: (live) => deleteLiveItem(portalUrl, token, env.webOrigin, live),
     })
     const response: Record<string, unknown> = {
@@ -1063,8 +1179,12 @@ app.get('/api/activity', requireAuth, asyncRoute(async (_req, res) => {
 }))
 
 app.use((error: unknown, _req: Request, res: Response, _next: NextFunction) => {
-  console.error(error)
-  res.status(503).json({ error: 'Database is not ready.' })
+  console.error('Unhandled API request error', error)
+  if (databaseStatus() !== 'ok') {
+    res.status(503).json({ error: 'Database is still initializing.' })
+    return
+  }
+  res.status(500).json({ error: 'The server could not complete the request.' })
 })
 
 app.listen(env.port, () => {

@@ -18,6 +18,23 @@ type Job = {
   actor: string
 }
 
+export type UserOperationJob = {
+  portalUrl: string
+  username: string
+  password: string
+  operation: string
+  args: Record<string, unknown>
+}
+
+const userOperationLimitMs = 15 * 60 * 1000
+
+export class UserOperationError extends Error {
+  constructor(message: string, readonly statusCode: number) {
+    super(message)
+    this.name = 'UserOperationError'
+  }
+}
+
 function pythonBin() {
   if (process.env.COLLECTOR_PYTHON) return process.env.COLLECTOR_PYTHON
   const venv = process.platform === 'win32'
@@ -136,6 +153,85 @@ export function runReport(orgId: string, kind: 'json' | 'xlsx', rowLimit = 500):
       if (code === 0) resolve(Buffer.concat(chunks))
       else reject(new Error(stderr.trim().split('\n').pop() || `The report exited with code ${code}.`))
     })
+  })
+}
+
+export function runUserOperation(job: UserOperationJob): Promise<unknown> {
+  return new Promise((resolve, reject) => {
+    const child = spawn(pythonBin(), [path.join(collectorDir, 'user_ops.py')], {
+      cwd: collectorDir,
+      env: { ...process.env, PYTHONIOENCODING: 'utf-8' },
+      windowsHide: true,
+    })
+    const chunks: Buffer[] = []
+    let stderr = ''
+    let settled = false
+    let timer: NodeJS.Timeout | undefined
+    const finish = (error?: Error, value?: unknown) => {
+      if (settled) return
+      settled = true
+      if (timer) clearTimeout(timer)
+      if (error) reject(error)
+      else resolve(value)
+    }
+    const rejectWorker = (message: string, statusCode = 502) => {
+      if (settled) return
+      console.error('ArcGIS user operation failed.', {
+        operation: job.operation,
+        statusCode,
+      })
+      finish(new UserOperationError(message, statusCode))
+    }
+
+    child.stdout.on('data', (chunk: Buffer) => chunks.push(chunk))
+    child.stderr.on('data', (chunk: Buffer) => {
+      stderr = (stderr + chunk.toString()).slice(-4000)
+    })
+    child.stdin.on('error', (error) => rejectWorker(error.message))
+
+    timer = setTimeout(() => {
+      child.kill()
+      rejectWorker('The ArcGIS user operation timed out. Check ArcGIS before retrying.', 504)
+    }, userOperationLimitMs)
+
+    child.on('error', (error) => rejectWorker(error.message))
+    child.on('close', (code) => {
+      const output = Buffer.concat(chunks).toString('utf8').trim()
+      let payload: unknown
+      try {
+        payload = JSON.parse(output)
+      } catch {
+        rejectWorker(stderr.trim().split('\n').pop() || 'The ArcGIS worker returned invalid JSON.')
+        return
+      }
+      if (code === 0) {
+        finish(undefined, payload)
+        return
+      }
+      const errorPayload = typeof payload === 'object' && payload !== null
+        ? payload as { error?: unknown; error_type?: unknown }
+        : {}
+      const message = typeof errorPayload.error === 'string'
+        ? errorPayload.error
+        : stderr.trim().split('\n').pop() || `The ArcGIS worker exited with code ${code}.`
+      const statusCode = errorPayload.error_type === 'ArcGISPrivilegeError'
+        || errorPayload.error_type === 'NotAdminError'
+        ? 403
+        : errorPayload.error_type === 'ArcGISAuthenticationError'
+          ? 400
+          : errorPayload.error_type === 'ValueError' || errorPayload.error_type === 'TypeError'
+            ? 400
+            : 502
+      rejectWorker(message, statusCode)
+    })
+
+    child.stdin.end(JSON.stringify({
+      portal_url: job.portalUrl,
+      username: job.username,
+      password: job.password,
+      operation: job.operation,
+      args: job.args,
+    }))
   })
 }
 

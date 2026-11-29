@@ -29,13 +29,19 @@ type DeleteResult = {
   notification_summary?: { notifications?: DeleteNotification[] } | null
 }
 
+export type DeleteTarget = Pick<ContentRow, 'org_id' | 'item_id' | 'title' | 'portal_url'>
+
 export function DeleteConfirmationDialog({
   item,
+  expectedOwner,
   onAccessChecked,
+  onResult,
   onClose,
 }: {
-  item: ContentRow
+  item: DeleteTarget
+  expectedOwner?: string
   onAccessChecked: (orgId: string, access: DeleteAccess) => void
+  onResult?: (result: Pick<DeleteResult, 'ok' | 'message' | 'deleted_items'>) => void
   onClose: () => void
 }) {
   const dependencies = useApi<ItemDependencies>(
@@ -75,6 +81,7 @@ export function DeleteConfirmationDialog({
         action,
         portal_url: item.portal_url,
         item_id: item.item_id,
+        ...(expectedOwner ? { expected_owner: expectedOwner } : {}),
         ...(password ? { password } : {}),
         ...body,
       }),
@@ -147,6 +154,7 @@ export function DeleteConfirmationDialog({
       })
       if (response) {
         setResult(response)
+        onResult?.(response)
       }
     } catch (reason) {
       setError(`Deletion was not confirmed. Check ArcGIS Online before retrying. ${
@@ -222,7 +230,7 @@ export function DeleteConfirmationDialog({
             </p>
             <form id="delete-password-form" onSubmit={submitPassword} className="mt-3">
               <label className="block text-sm text-muted">
-                ArcGIS password
+                ArcGIS password <span className="text-danger" aria-hidden="true">*</span>
                 <input
                   type="password"
                   autoComplete="off"

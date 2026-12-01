@@ -336,6 +336,7 @@ app.get('/api/users', requireAuth, asyncRoute(async (req, res) => {
        u.org_id,
        u.username,
        coalesce(u.full_name, u.username) as full_name,
+       u.email,
        u.user_type,
        u.role_name,
        u.disabled,
@@ -385,9 +386,16 @@ app.get('/api/groups', requireAuth, asyncRoute(async (req, res) => {
        g.item_count,
        g.modified_at,
        g.days_since_modified,
-       o.url as portal_url
+       o.url as portal_url,
+       gr.tags,
+       case
+         when jsonb_typeof(gr.details->'typeKeywords') = 'array'
+         then array(select jsonb_array_elements_text(gr.details->'typeKeywords'))
+         else null
+       end as type_keywords
      from v_groups g
      join organizations o on o.org_id = g.org_id
+     join groups gr on gr.org_id = g.org_id and gr.group_id = g.group_id
      ${where.length ? `where ${where.join(' and ')}` : ''}
      order by g.title asc`,
     params,
@@ -512,6 +520,9 @@ app.get('/api/content', requireAuth, asyncRoute(async (req, res) => {
        i.is_empty,
        i.deprecated,
        i.owner_disabled,
+       i.url,
+       i.tags,
+       i.type_keywords,
        o.url as portal_url
      from v_items i
      join organizations o on o.org_id = i.org_id

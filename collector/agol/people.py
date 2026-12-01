@@ -36,7 +36,7 @@ USER_TYPE_NAMES = {
     "insightsAnalystUT": "Insights Analyst",
 }
 
-USER_FIELDS = ["username", "fullName", "userLicenseTypeId", "roleId", "created", "lastLogin", "disabled"]
+USER_FIELDS = ["username", "fullName", "email", "userLicenseTypeId", "roleId", "created", "lastLogin", "disabled"]
 
 
 # org_* roles and templates: "i" followed by the same capital letter 15 times.

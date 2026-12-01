@@ -121,6 +121,8 @@ export function UsersOverview() {
       plural="users"
       empty={active.status ? 'No users match this filter.' : 'No users recorded yet.'}
       banner={() => bar}
+      searchPlaceholder="Search id, username, email…"
+      searchText={(row) => [row.id, row.username, row.email]}
       columns={[
         { header: 'Name', width: 'w-[20%]', cell: (row) => row.full_name, text: (row) => row.full_name },
         {
@@ -151,6 +153,8 @@ export function GroupsOverview() {
       plural="groups"
       empty={active.status ? 'No groups match this filter.' : 'No groups recorded yet.'}
       banner={() => bar}
+      searchPlaceholder="Search id, title, tags, type keywords…"
+      searchText={(row) => [row.group_id, row.title, ...(row.tags ?? []), ...(row.type_keywords ?? [])]}
       columns={[
         { header: 'Name', width: 'w-[26%]', cell: (row) => row.title, text: (row) => row.title },
         { header: 'Access', width: 'w-[8%]', cell: (row) => blank(row.access) },
@@ -209,6 +213,16 @@ export function ContentOverview() {
           )}
         </>
       )}
+      searchPlaceholder="Search id, title, type, tags, type keywords, url, owner…"
+      searchText={(row) => [
+        row.item_id,
+        row.title,
+        row.type,
+        row.owner_username,
+        row.url,
+        ...(row.tags ?? []),
+        ...(row.type_keywords ?? []),
+      ]}
       columns={[
         { header: 'Title', width: 'w-[17%]', cell: (row) => row.title, text: (row) => itemNotes(row) },
         { header: 'Type', width: 'w-[11%]', cell: (row) => row.type, text: (row) => row.type },

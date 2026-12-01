@@ -100,6 +100,7 @@ export type UserRow = {
   org_id: string
   username: string
   full_name: string
+  email: string | null
   user_type: string | null
   role_name: string | null
   disabled: boolean
@@ -121,6 +122,8 @@ export type GroupRow = {
   modified_at: string | null
   days_since_modified: number | null
   portal_url: string
+  tags: string[] | null
+  type_keywords: string[] | null
 }
 
 export type ReportSheet = {
@@ -149,6 +152,9 @@ export type ContentRow = {
   is_empty: boolean | null
   deprecated: boolean
   owner_disabled: boolean
+  url: string | null
+  tags: string[] | null
+  type_keywords: string[] | null
   portal_url: string
 }
 

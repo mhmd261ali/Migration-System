@@ -44,6 +44,45 @@ export function PanelMessage({
   )
 }
 
+export const PAGE_SIZE = 30
+
+export function Pager({
+  page,
+  pageCount,
+  onChange,
+}: {
+  page: number
+  pageCount: number
+  onChange: (page: number) => void
+}) {
+  if (pageCount <= 1) return null
+  return (
+    <div className="mt-3 flex flex-wrap items-center justify-between gap-2 text-sm">
+      <p className="text-muted">
+        Page {page} of {pageCount}
+      </p>
+      <div className="flex gap-2">
+        <button
+          type="button"
+          disabled={page <= 1}
+          onClick={() => onChange(page - 1)}
+          className="rounded-lg border border-line px-3 py-1.5 text-ink disabled:opacity-40 enabled:hover:border-teal enabled:hover:text-teal"
+        >
+          Previous
+        </button>
+        <button
+          type="button"
+          disabled={page >= pageCount}
+          onClick={() => onChange(page + 1)}
+          className="rounded-lg border border-line px-3 py-1.5 text-ink disabled:opacity-40 enabled:hover:border-teal enabled:hover:text-teal"
+        >
+          Next
+        </button>
+      </div>
+    </div>
+  )
+}
+
 export function StatusPill({ value }: { value: string }) {
   const quiet = value === 'active' || value === 'ready' || value === 'succeeded' || value === 'connected'
   return (

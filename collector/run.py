@@ -245,16 +245,17 @@ def _members(db, org_id, users, role_names, type_names, now):
     )
     db.cursor().executemany(
         """insert into users
-             (org_id, username, full_name, user_type_id, role_id, created_at, last_login_at,
+             (org_id, username, full_name, email, user_type_id, role_id, created_at, last_login_at,
               disabled, is_member, fetched_at)
-           values (%s, %s, %s, %s, %s, %s, %s, %s, true, %s)
+           values (%s, %s, %s, %s, %s, %s, %s, %s, %s, true, %s)
            on conflict (org_id, username) do update set
-             full_name = excluded.full_name, user_type_id = excluded.user_type_id,
+             full_name = excluded.full_name, email = coalesce(excluded.email, users.email),
+             user_type_id = excluded.user_type_id,
              role_id = excluded.role_id, created_at = excluded.created_at,
              last_login_at = excluded.last_login_at, disabled = excluded.disabled,
              is_member = true, fetched_at = excluded.fetched_at""",
-        [(org_id, row["username"], row.get("fullName"), row.get("userLicenseTypeId"), row.get("roleId"),
-          _ts(row.get("created")), _ts(row.get("lastLogin")), bool(row.get("disabled")), now)
+        [(org_id, row["username"], row.get("fullName"), row.get("email"), row.get("userLicenseTypeId"),
+          row.get("roleId"), _ts(row.get("created")), _ts(row.get("lastLogin")), bool(row.get("disabled")), now)
          for row in users],
     )
 

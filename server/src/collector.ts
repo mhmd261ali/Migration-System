@@ -44,11 +44,11 @@ function pythonBin() {
 }
 
 function describeRun(
-  run: { status: string; summary: { baseline?: boolean; changes?: number } | null } | undefined,
+  run: { status: string; summary: { tracking_started?: boolean; changes?: number } | null } | undefined,
   portalUrl: string,
 ) {
   if (run?.status !== 'succeeded') return { action: 'collection failed', target: portalUrl }
-  if (run.summary?.baseline) return { action: 'collected the organization', target: portalUrl }
+  if (run.summary?.tracking_started) return { action: 'collected the organization', target: portalUrl }
   const changes = run.summary?.changes ?? 0
   if (changes === 0) return { action: 'checked the organization', target: `${portalUrl} · no changes` }
   return {
@@ -273,7 +273,7 @@ async function finishRun(runId: string, failure: string | null) {
   }
   const outcome = await pool.query<{
     status: string
-    summary: { baseline?: boolean; changes?: number } | null
+    summary: { tracking_started?: boolean; changes?: number } | null
     requested_by: string | null
     url: string
   }>(

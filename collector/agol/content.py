@@ -2,7 +2,7 @@
 
 import pandas as pd
 
-from agol.search import by_created
+from agol.search import by_created, created_window
 
 SERVICE_TYPES = [
     "Feature Service",
@@ -42,8 +42,9 @@ def all_items(gis):
 
 
 # Every item as the full search record, plus how many repeated results paging dropped.
-def all_records(gis, stats=None):
+def all_records(gis, stats=None, window=None):
     org_id = gis.properties.id
+    start, end = window if window is not None else created_window()
 
     # One page of items, oldest first.
     def fetch(cursor, end, size):
@@ -57,12 +58,14 @@ def all_records(gis, stats=None):
         )
         return response["results"]
 
-    return by_created(fetch, stats=stats)
+    return by_created(fetch, stats=stats, window=(start, end))
 
 
 # What ArcGIS Online says the item total is, to check the paged list against.
-def item_total(gis):
-    return int(gis.content.advanced_search(query=f"orgid:{gis.properties.id}", return_count=True))
+def item_total(gis, window=None):
+    start, end = window if window is not None else created_window()
+    query = f"orgid:{gis.properties.id} AND created:[{start} TO {end}]"
+    return int(gis.content.advanced_search(query=query, return_count=True))
 
 
 def trim(record):

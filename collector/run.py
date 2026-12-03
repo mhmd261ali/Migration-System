@@ -9,6 +9,7 @@ import json
 import os
 import sys
 import time
+from bisect import bisect_right
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -19,8 +20,56 @@ from psycopg.types.json import Jsonb
 
 from agol import content, item_details, members, organization, people, usage
 from agol.connect import connect_with, log, safely
-from agol.groups import _all as all_group_rows
+from agol.groups import _all as all_group_rows, group_total
 from agol.report import _blocked, _plain
+from agol.search import SEARCH_TOTAL_CAP, created_window, plan_partitions, recount_partitions
+
+GROUP_DETAILS_CHECK = "Groups whose members and items were read"
+GROUP_INVENTORY_CHECK = "Groups listed vs ArcGIS group total"
+ITEM_INVENTORY_CHECK = "Items listed vs ArcGIS item total"
+GROUP_SCOPED_ENTITIES = {"group_member", "group_share"}
+# Kinds tracked for existence only: their field changes are kept in snapshots but
+# never reported. Item metadata is out of scope, and so is a member's role inside a
+# group (ownership is tracked on the group itself, through its owner field).
+EXISTENCE_ONLY_KINDS = {"item", "group_member"}
+# The details-check key that lists the groups whose member list / content the
+# account could read in full.
+COMPLETE_GROUP_READ_KEYS = {
+    "group_member": "member_complete_group_ids",
+    "group_share": "content_complete_group_ids",
+}
+INVENTORY_ENTITY_TYPES = {"group", "item"}
+# The privilege that lets an account see every group / item in the organization.
+INVENTORY_VIEW_PRIVILEGES = {
+    "groups": "portal:admin:viewGroups",
+    "items": "portal:admin:viewItems",
+}
+# Group fields kept in the snapshot but never reported as a change. modified changes
+# with every edit. created never changes: ArcGIS just returns it at different
+# precisions (with or without milliseconds), and it is used only as creation evidence.
+GROUP_UNREPORTED_FIELDS = {"modified", "created"}
+GROUP_METADATA_FIELDS = (
+    "description",
+    "snippet",
+    "typeKeywords",
+    "phone",
+    "categories",
+    "sortField",
+    "sortOrder",
+    "isReadOnly",
+    "notificationsEnabled",
+    "hiddenMembers",
+    "leavingDisallowed",
+    "membershipAccess",
+    "capabilities",
+    "featuredItemsId",
+    "thumbnail",
+    "displaySettings",
+    "provider",
+    "providerGroupName",
+    "collaborationInfo",
+)
+GROUP_SET_FIELDS = {"tags", "typeKeywords", "categories", "capabilities"}
 
 
 def main():
@@ -67,16 +116,45 @@ def collect(gis, item_cache):
         "counts": run("counts", lambda: members.counts(gis)),
         "roles": run("roles", lambda: members.roles(gis)),
         "invitations": run("invitations", lambda: members.invitations(gis)),
-        "groups": run("groups", lambda: all_group_rows(gis)),
-        "items": run("items", lambda: content.all_records(gis, search_stats)),
-        "item_total": run("item total", lambda: content.item_total(gis)),
+    }
+    # Search totals stop at 10,000, so each inventory is counted in creation-time
+    # partitions that stay below the cap, before and after one full listing.
+    inventory_window = created_window()
+    split_at = int(time.time() * 1000) + 86_400_000
+
+    def count_groups(start, end):
+        return group_total(gis, (start, end))
+
+    def count_items(start, end):
+        return content.item_total(gis, (start, end))
+
+    def partitions_after(before, count):
+        return (lambda: recount_partitions(count, before)) if isinstance(before, list) else (lambda: None)
+
+    report["group_partitions_before"] = run(
+        "group totals before listing",
+        lambda: plan_partitions(count_groups, inventory_window, split_at=split_at),
+    )
+    report["groups"] = run("groups", lambda: all_group_rows(gis, inventory_window))
+    report["group_partitions_after"] = run(
+        "group totals after listing", partitions_after(report["group_partitions_before"], count_groups)
+    )
+    report["item_partitions_before"] = run(
+        "item totals before listing",
+        lambda: plan_partitions(count_items, inventory_window, split_at=split_at),
+    )
+    report["items"] = run("items", lambda: content.all_records(gis, search_stats, inventory_window))
+    report["item_partitions_after"] = run(
+        "item totals after listing", partitions_after(report["item_partitions_before"], count_items)
+    )
+    report.update({
         "credits": run("credits", lambda: usage.credits(gis)),
         "licenses": run("licenses", lambda: usage.licenses(gis)),
         "storage": run("storage", lambda: usage.storage(gis)),
         "people": run("members", lambda: people.members(gis)),
         "role_names": run("role names", lambda: people.role_names(gis)),
         "type_names": run("user type names", lambda: people.user_type_names(gis)),
-    }
+    })
     for section in ("groups", "items"):
         if isinstance(report[section], list):
             report[section] = [row for row in report[section] if isinstance(row, dict) and row.get("id")]
@@ -126,12 +204,23 @@ def collect(gis, item_cache):
     # Only an administrator sees every group, item, and invitation. For anyone
     # else, something missing from a scan may just be hidden, not deleted.
     report["full_view"] = me.role == "org_admin" or people.is_admin(me)
+    # Seeing every user is not seeing every group or item: each inventory needs its
+    # own view-all privilege before an absence can mean a deletion.
+    report["inventory_view"] = _inventory_view(getattr(me, "privileges", None))
     return report
+
+
+def _inventory_view(privileges):
+    granted = set(privileges) if isinstance(privileges, (list, tuple, set)) else set()
+    return {kind: privilege if privilege in granted else None for kind, privilege in INVENTORY_VIEW_PRIVILEGES.items()}
 
 
 def store(db, org_id, run_id, r):
     now = datetime.now(timezone.utc)
     summary = {}
+    # Names as last stored, read before this run prunes or rewrites anything, so
+    # removal events can name what was removed.
+    known_labels = _known_labels(db, org_id)
 
     if r["profile_read"]:
         _organization(db, org_id, r["profile"], now)
@@ -176,10 +265,10 @@ def store(db, org_id, run_id, r):
     _owners(db, org_id, r["me"], groups or [], items or [], now)
 
     if groups is not None:
-        _groups(db, org_id, groups, now, full)
+        _groups(db, org_id, groups, now, _evidence(r, "groups")["verified_complete"])
         summary["groups"] = len(groups)
     if items is not None:
-        _items(db, org_id, items, now, full)
+        _items(db, org_id, items, now, _evidence(r, "items")["verified_complete"])
         _services(db, org_id, items, now)
         summary["items"] = len(items)
         if isinstance(r["item_details"], dict):
@@ -197,8 +286,13 @@ def store(db, org_id, run_id, r):
     if isinstance(r["storage"], dict):
         _storage(db, org_id, run_id, r["storage"], now)
 
-    baseline, changes = _track(db, org_id, run_id, r, now)
-    summary["baseline"] = baseline
+    tracking_started, changes = _track(db, org_id, run_id, r, now, known_labels)
+    summary["tracking_started"] = tracking_started
+    summary["inventory_completeness"] = {
+        "groups": _evidence(r, "groups")["status"],
+        "items": _evidence(r, "items")["status"],
+    }
+    summary["inventory_view"] = r.get("inventory_view")
     summary["changes"] = changes
 
     for gap in r["gaps"]:
@@ -321,20 +415,36 @@ def _checks(db, org_id, run_id, r):
         check("Members stored vs ArcGIS member total", counts.get("total"), stored,
               {"method": found["method"]})
 
-        for label, key, column in (("role", "roles", "role_id"), ("user type", "counts", "user_type_id")):
+        for label, key, column, field in (
+            ("role", "roles", "role_id", "roleId"),
+            ("user type", "counts", "user_type_id", "userLicenseTypeId"),
+        ):
             source = r[key] if isinstance(r[key], dict) else {}
             live = source.get("counts") if key == "roles" else source.get("by_user_type")
             if not isinstance(live, list) or not found["details_visible"]:
                 continue
             arcgis = {row.get("key"): _int(row.get("count")) or 0 for row in live if row.get("key")}
+            # A visible last login does not mean ArcGIS returned this field: when no
+            # member has it, the stored side is unknown, not zero.
+            missing = sum(1 for user in found["users"] if not user.get(field))
+            if found["users"] and missing == len(found["users"]):
+                check(f"Members per {label} match ArcGIS", len(arcgis), None, {
+                    "unavailable": f"ArcGIS did not return a {label} for any member to the collecting account.",
+                    "field": field,
+                })
+                continue
             ours = dict(db.execute(
                 f"select {column}, count(*) from users where org_id = %s and is_member group by 1", (org_id,)
             ).fetchall())
             keys = sorted(set(arcgis) | {k for k in ours if k})
             differences = [{"key": k, "arcgis": arcgis.get(k, 0), "stored": ours.get(k, 0)}
                            for k in keys if arcgis.get(k, 0) != ours.get(k, 0)]
-            check(f"Members per {label} match ArcGIS", len(keys), len(keys) - len(differences),
-                  {"differences": differences} if differences else None)
+            details = {}
+            if differences:
+                details["differences"] = differences
+            if missing:
+                details[f"members_without_{field}"] = missing
+            check(f"Members per {label} match ArcGIS", len(keys), len(keys) - len(differences), details or None)
 
     if isinstance(r["groups"], list):
         stored_groups = db.execute(
@@ -342,20 +452,39 @@ def _checks(db, org_id, run_id, r):
             (org_id, [row["id"] for row in r["groups"]]),
         ).fetchone()[0]
         check("Groups stored vs groups listed", len(r["groups"]), stored_groups)
+        evidence = _evidence(r, "groups")
+        check(GROUP_INVENTORY_CHECK, evidence["expected"], evidence["listed"], _evidence_details(evidence))
     details = r["group_details"] if isinstance(r["group_details"], dict) else None
     if details and isinstance(r["groups"], list):
         failed = details.get("failed") or []
-        check("Groups whose members and items were read", len(r["groups"]), len(details["groups"]),
-              {"failed": failed} if failed else None)
+        member_complete, content_complete = _group_read_coverage(r)
+        check(
+            GROUP_DETAILS_CHECK,
+            len(r["groups"]),
+            len(details["groups"]),
+            {
+                "successful_group_ids": sorted(details["groups"]),
+                "member_complete_group_ids": sorted(member_complete),
+                "content_complete_group_ids": sorted(content_complete),
+                "failed": failed,
+                # Member lists and group content depend on what the account can see;
+                # history is only compared between reads made with the same view.
+                "groups_view_all": _groups_view_all(r),
+            },
+        )
     if isinstance(r["items"], list):
         stored_items = db.execute(
             "select count(*) from items where org_id = %s and item_id = any(%s)",
             (org_id, [row["id"] for row in r["items"]]),
         ).fetchone()[0]
         check("Items stored vs items listed", len(r["items"]), stored_items)
-        if isinstance(r["item_total"], int):
-            check("Items listed vs ArcGIS item total", r["item_total"], len(r["items"]),
-                  {"duplicate_search_results_removed": r.get("search_duplicates")})
+        evidence = _evidence(r, "items")
+        check(
+            ITEM_INVENTORY_CHECK,
+            evidence["expected"],
+            evidence["listed"],
+            dict(_evidence_details(evidence), duplicate_search_results_removed=r.get("search_duplicates")),
+        )
 
     db.cursor().executemany(
         """insert into collection_checks (org_id, run_id, check_name, expected, actual, ok, details)
@@ -517,7 +646,7 @@ def _owners(db, org_id, me, groups, items, now):
     )
 
 
-def _groups(db, org_id, rows, now, full):
+def _groups(db, org_id, rows, now, inventory_complete):
     db.cursor().executemany(
         """insert into groups
              (org_id, group_id, title, owner_username, access, created_at, modified_at,
@@ -525,7 +654,7 @@ def _groups(db, org_id, rows, now, full):
            values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
            on conflict (org_id, group_id) do update set
              title = excluded.title, owner_username = excluded.owner_username,
-             access = excluded.access, created_at = excluded.created_at,
+             access = excluded.access, created_at = coalesce(excluded.created_at, groups.created_at),
              modified_at = excluded.modified_at, is_invitation_only = excluded.is_invitation_only,
              is_view_only = excluded.is_view_only, protected = excluded.protected,
              auto_join = excluded.auto_join, tags = excluded.tags, fetched_at = excluded.fetched_at,
@@ -538,14 +667,14 @@ def _groups(db, org_id, rows, now, full):
             for row in rows
         ],
     )
-    if full:
+    if inventory_complete:
         db.execute(
             "delete from groups where org_id = %s and not (group_id = any(%s))",
             (org_id, [row["id"] for row in rows]),
         )
 
 
-def _items(db, org_id, rows, now, full):
+def _items(db, org_id, rows, now, inventory_complete):
     db.cursor().executemany(
         """insert into items
              (org_id, item_id, title, type, owner_username, access, created_at, modified_at,
@@ -555,7 +684,7 @@ def _items(db, org_id, rows, now, full):
            values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
            on conflict (org_id, item_id) do update set
              title = excluded.title, type = excluded.type, owner_username = excluded.owner_username,
-             access = excluded.access, created_at = excluded.created_at,
+             access = excluded.access, created_at = coalesce(excluded.created_at, items.created_at),
              modified_at = excluded.modified_at, views = excluded.views,
              completeness_score = excluded.completeness_score,
              content_status = excluded.content_status, description = excluded.description,
@@ -575,7 +704,7 @@ def _items(db, org_id, rows, now, full):
             for row in rows
         ],
     )
-    if full:
+    if inventory_complete:
         db.execute(
             "delete from items where org_id = %s and not (item_id = any(%s))",
             (org_id, [row["id"] for row in rows]),
@@ -828,16 +957,21 @@ def _entities(r):
             add("invitation", key, row, row.get("email"))
 
     if isinstance(r["groups"], list):
-        if full:
+        if _evidence(r, "groups")["verified_complete"]:
             complete.add("group")
         for row in r["groups"]:
-            add("group", row["id"], {key: value for key, value in row.items() if key != "details"}, row.get("title"))
+            state = {key: value for key, value in row.items() if key != "details"}
+            details = row.get("details") if isinstance(row.get("details"), dict) else {}
+            for field in GROUP_METADATA_FIELDS:
+                state[field] = details.get(field)
+            state = _normalize_group_state(state)
+            add("group", row["id"], state, row.get("title"))
 
     if isinstance(r["items"], list):
-        if full:
+        if _evidence(r, "items")["verified_complete"]:
             complete.add("item")
         for row in r["items"]:
-            add("item", row["id"], {key: value for key, value in row.items() if key != "size"}, row.get("title"))
+            add("item", row["id"], {"created": row.get("created")}, row.get("title"))
 
     rows, readable = _license_rows(licenses)
     if full:
@@ -858,21 +992,24 @@ def _entities(r):
                 "disabled": bool(row.get("disabled")),
             }, row.get("fullName") or row["username"])
 
-    # Members and shares are complete only for the groups that were read.
+    # Members and shares are complete only for the groups that were read, and only
+    # where the account could see the whole member list or content.
     details = r["group_details"] if isinstance(r["group_details"], dict) else None
     if details:
         titles = {row["id"]: row.get("title") for row in r["groups"]} if isinstance(r["groups"], list) else {}
+        member_complete, content_complete = _group_read_coverage(r)
         for gid, d in details["groups"].items():
             title = titles.get(gid) or gid
-            scopes.add(("group_member", gid))
-            scopes.add(("group_share", gid))
+            if gid in member_complete:
+                scopes.add(("group_member", gid))
+            if gid in content_complete:
+                scopes.add(("group_share", gid))
             for username, role in d["members"].items():
                 add("group_member", f"{gid}:{username}", {"role": role}, f"{username} in {title}")
+            item_rows = d.get("item_rows") or {}
             for item_id in d["items"]:
-                add("group_share", f"{gid}:{item_id}", {"shared": True}, f"{item_id} in {title}")
-        if full and not details.get("failed"):
-            complete.update({"group_member", "group_share"})
-
+                item_title = (item_rows.get(item_id) or {}).get("title") or item_id
+                add("group_share", f"{gid}:{item_id}", {"shared": True}, f"{item_title} in {title}")
     return current, complete, scopes
 
 
@@ -881,60 +1018,390 @@ def _hash(state):
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
+def _count(value):
+    return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else None
+
+
+# [(start, end, total)] if value is a gap-free, in-order partition of window whose
+# totals are all exact (below the Search cap); otherwise None.
+def _partitions(value, window):
+    if not isinstance(value, list) or not value:
+        return None
+    parsed = []
+    expected_start = window[0]
+    for entry in value:
+        if not isinstance(entry, (list, tuple)) or len(entry) != 3:
+            return None
+        start, end, total = (_count(part) for part in entry)
+        if start is None or end is None or total is None:
+            return None
+        if start != expected_start or end < start or total >= SEARCH_TOTAL_CAP:
+            return None
+        parsed.append((start, end, total))
+        expected_start = end + 1
+    return parsed if parsed[-1][1] == window[1] else None
+
+
+# Whether a listing is the whole inventory. Totals are read per creation-time
+# partition before and after the listing; every listed record is placed in its
+# partition by its own created time, and each partition must hold exactly as
+# many records as ArcGIS reported for it, both times. Matching overall totals
+# alone are not enough. status: verified, incomplete, or unknown.
+def _inventory_evidence(view_basis, rows, before, after, window=None):
+    window = window or created_window()
+    evidence = {
+        "status": "unknown", "verified_complete": False, "reason": None,
+        # Whether the listing holds everything this account can see: every partition's
+        # count before and after the listing matched the records listed in it.
+        "listing_complete": False,
+        "full_view": view_basis is not None, "view_basis": view_basis,
+        "expected": None, "listed": len(rows) if isinstance(rows, list) else None,
+        "source_total_before": None, "source_total_after": None, "partitions": None,
+    }
+    planned = _partitions(before, window)
+    recounted = _partitions(after, window)
+    if planned:
+        evidence["source_total_before"] = sum(total for _, _, total in planned)
+    if recounted:
+        evidence["source_total_after"] = sum(total for _, _, total in recounted)
+    if evidence["source_total_before"] is not None and evidence["source_total_before"] == evidence["source_total_after"]:
+        evidence["expected"] = evidence["source_total_before"]
+    if not isinstance(rows, list):
+        evidence["reason"] = "The inventory could not be listed."
+        return evidence
+    if not planned or not recounted or [p[:2] for p in planned] != [p[:2] for p in recounted]:
+        evidence["reason"] = "ArcGIS totals were not available for every partition before and after listing."
+        return evidence
+
+    starts = [start for start, _, _ in planned]
+    listed = [0] * len(planned)
+    seen, outside, repeated = set(), 0, 0
+    for row in rows:
+        created = _count(row.get("created")) if isinstance(row, dict) else None
+        index = bisect_right(starts, created) - 1 if created is not None else -1
+        if index < 0 or created > planned[index][1]:
+            outside += 1
+            continue
+        if row.get("id") in seen:
+            repeated += 1
+            continue
+        seen.add(row.get("id"))
+        listed[index] += 1
+    evidence["partitions"] = [
+        {"start": start, "end": end, "before": total, "after": recounted[index][2], "listed": listed[index]}
+        for index, (start, end, total) in enumerate(planned)
+    ]
+    mismatched = [p for p in evidence["partitions"] if not p["before"] == p["after"] == p["listed"]]
+    evidence["listing_complete"] = not (outside or repeated or mismatched)
+    if not evidence["full_view"]:
+        evidence["reason"] = "The collecting account cannot view every record of this inventory."
+        return evidence
+
+    if outside or repeated or mismatched:
+        evidence["status"] = "incomplete"
+        evidence["reason"] = (
+            f"{len(mismatched)} partitions differ from the listing, {outside} records fall outside "
+            f"the counted window, {repeated} records repeat."
+        )
+        return evidence
+    evidence["status"] = "verified"
+    evidence["verified_complete"] = True
+    return evidence
+
+
+def _evidence(r, kind):
+    singular = kind[:-1]
+    return _inventory_evidence(
+        (r.get("inventory_view") or {}).get(kind),
+        r.get(kind),
+        r.get(f"{singular}_partitions_before"),
+        r.get(f"{singular}_partitions_after"),
+    )
+
+
+def _evidence_details(evidence):
+    partitions = evidence["partitions"] or []
+    return {
+        "source_total_before": evidence["source_total_before"],
+        "source_total_after": evidence["source_total_after"],
+        # The unpartitioned total reached the Search cap, so it was split.
+        "source_total_capped": len(partitions) > 1,
+        "partitions": partitions,
+        "full_view": evidence["full_view"],
+        "view_basis": evidence["view_basis"],
+        "verified_complete": evidence["verified_complete"],
+        "listing_complete": evidence["listing_complete"],
+        "status": evidence["status"],
+        "reason": evidence["reason"],
+    }
+
+
+def _groups_view_all(r):
+    return (r.get("inventory_view") or {}).get("groups") is not None
+
+
+# Of the groups read without error, those whose member list and whose content the
+# account could see in full. ArcGIS lists a group's content only as far as the reader
+# may open each item; members of the group may open everything shared with it, and an
+# account that can view all items sees it all. A hidden member list is complete only
+# for the group's owner and managers, or an account that can view all groups. Only
+# these reads can show that a member or item is no longer in the group.
+def _group_read_coverage(r):
+    details = r.get("group_details") if isinstance(r.get("group_details"), dict) else None
+    if not details:
+        return set(), set()
+    reader = (r.get("me") or {}).get("username")
+    view = r.get("inventory_view") or {}
+    listed = r.get("groups") if isinstance(r.get("groups"), list) else []
+    rows = {row.get("id"): row for row in listed if isinstance(row, dict)}
+    member_complete, content_complete = set(), set()
+    for group_id, read in (details.get("groups") or {}).items():
+        role = (read.get("members") or {}).get(reader) if reader else None
+        group_details = (rows.get(group_id) or {}).get("details")
+        hidden = (group_details or {}).get("hiddenMembers") is not False
+        if view.get("groups") is not None or role in ("owner", "admin") or not hidden:
+            member_complete.add(group_id)
+        if view.get("items") is not None or role is not None:
+            content_complete.add(group_id)
+    return member_complete, content_complete
+
+
+def _normalize_group_state(state):
+    normalized = dict(state)
+    for field in GROUP_SET_FIELDS:
+        if isinstance(normalized.get(field), list):
+            normalized[field] = sorted(set(normalized[field]))
+    return normalized
+
+
+# A group/item inventory check that proves its run listed every record: totals
+# matched the listing partition by partition, and the account held that inventory's
+# view-all privilege. Checks written before partitioning have no view_basis (their
+# full_view only meant the account could view users) and never qualify.
+VERIFIED_INVENTORY_SQL = """
+    {alias}.ok is true
+    and {alias}.details->>'verified_complete' = 'true'
+    and {alias}.details->>'full_view' = 'true'
+    and {alias}.details->>'view_basis' is not null
+    and {alias}.expected = {alias}.actual
+    and {alias}.expected >= 0"""
+
+# A run whose group reads were made by the same account, role, and group view as
+# this one. Member lists and group content depend on who reads them, so member and
+# share history is only compared between such reads.
+SAME_READER_SQL = """
+    {run}.signed_in_username = %(username)s
+    and {run}.signed_in_role is not distinct from %(role)s
+    and ({check}.details->>'groups_view_all' is null
+         or ({check}.details->>'groups_view_all')::boolean = %(groups_view_all)s)"""
+
+
+def _reader(r):
+    me = r.get("me") or {}
+    return {"username": me.get("username"), "role": me.get("role"), "groups_view_all": _groups_view_all(r)}
+
+
 # Compare this scan with the last snapshot of each entity. The first scan is the
 # baseline: it saves snapshots but writes no history.
-def _track(db, org_id, run_id, r, now):
+def _track(db, org_id, run_id, r, now, known_labels=None):
     current, complete, scopes = _entities(r)
+    known_labels = known_labels or {}
+    reader = _reader(r)
     previous = {}
     rows = db.execute(
-        """select distinct on (entity_type, entity_id)
-             entity_type, entity_id, state_json, state_hash, is_present
-           from entity_snapshots
-           where org_id = %s
-           order by entity_type, entity_id, observed_at desc""",
-        (org_id,),
+        f"""select distinct on (s.entity_type, s.entity_id)
+             s.entity_type, s.entity_id, s.state_json, s.state_hash, s.is_present
+           from entity_snapshots s
+           join report_runs r on r.run_id = s.run_id and r.org_id = s.org_id
+           join report_runs current_run
+             on current_run.run_id = %(run_id)s and current_run.org_id = %(org_id)s
+           where s.org_id = %(org_id)s and r.status = 'succeeded'
+             and r.finished_at is not null
+             and r.finished_at >= r.started_at
+             and r.finished_at < current_run.started_at
+             and (
+               s.is_present
+               or s.entity_type not in ('group', 'item')
+               or exists (
+                 select 1 from collection_checks inventory_check
+                 where inventory_check.org_id = s.org_id
+                   and inventory_check.run_id = s.run_id
+                   and {VERIFIED_INVENTORY_SQL.format(alias="inventory_check")}
+                   and (
+                     (s.entity_type = 'group' and inventory_check.check_name = %(group_check)s)
+                     or (s.entity_type = 'item' and inventory_check.check_name = %(item_check)s)
+                   )
+               )
+               -- A group its owner could no longer see in a complete listing of their
+               -- own view (see OWNED_GROUP_DELETION).
+               or (
+                 s.entity_type = 'group'
+                 and s.state_json->>'owner' = r.signed_in_username
+                 and exists (
+                   select 1 from collection_checks owner_check
+                   where owner_check.org_id = s.org_id
+                     and owner_check.run_id = s.run_id
+                     and owner_check.check_name = %(group_check)s
+                     and owner_check.details->>'listing_complete' = 'true'
+                 )
+               )
+             )
+             and (
+               s.entity_type not in ('group_member', 'group_share')
+               or exists (
+                 select 1 from collection_checks c
+                 where c.org_id = s.org_id and c.run_id = s.run_id
+                   and c.check_name = %(details_check)s
+                   and coalesce(
+                         c.details->(case s.entity_type
+                           when 'group_member' then 'member_complete_group_ids'
+                           else 'content_complete_group_ids' end),
+                         '[]'::jsonb
+                       ) ? split_part(s.entity_id, ':', 1)
+                   and {SAME_READER_SQL.format(run="r", check="c")}
+               )
+             )
+           order by s.entity_type, s.entity_id, r.finished_at desc, r.started_at desc,
+                    r.run_id desc, s.observed_at desc, s.snapshot_id desc""",
+        dict(
+            reader,
+            run_id=run_id,
+            org_id=org_id,
+            group_check=GROUP_INVENTORY_CHECK,
+            item_check=ITEM_INVENTORY_CHECK,
+            details_check=GROUP_DETAILS_CHECK,
+        ),
     ).fetchall()
     for kind, key, state, digest, present in rows:
+        if kind == "group" and isinstance(state, dict):
+            state = _normalize_group_state(state)
+            digest = _hash(state)
         previous[(kind, key)] = (state, digest, present)
-    baseline = not previous
+    inventory_baselines = _previous_inventory_baselines(db, org_id, run_id)
+    previous_reads = _previous_group_reads(db, org_id, run_id, reader)
+    baseline = not previous and not inventory_baselines and not any(previous_reads.values())
+
+    # A group seen for the first time whose ArcGIS creation time is after the previous
+    # successful run began did not exist at that run: it was created since. That holds
+    # whichever account reads it, so no complete group inventory is needed. A group that
+    # only became visible (shared, made public, the account added) was created earlier
+    # and is not reported.
+    previous_run_start = _previous_run_start(db, org_id, run_id)
+
+    def created_since_previous_run(state):
+        created_at = _ts(state.get("created"))
+        return previous_run_start is not None and created_at is not None and created_at > previous_run_start
+
+    new_groups = {
+        key: state
+        for (kind, key), (state, _) in current.items()
+        if kind == "group" and (kind, key) not in previous and created_since_previous_run(state)
+    }
 
     # A kind seen for the first time (for example users, once that was added) is its own baseline.
     known_kinds = {kind for kind, _ in previous}
+    known_kinds.update(inventory_baselines)
+    known_kinds.update(kind for kind, group_ids in previous_reads.items() if group_ids)
     snapshots = []
     changes = []
 
     def change(kind, key, action, field, old, new, label):
+        details = {"label": label} if label else {}
+        if kind == "group":
+            details.update(group_id=key, group_title=label or key)
+        elif kind in GROUP_SCOPED_ENTITIES:
+            group_id, group_title, subject = _scoped_names(kind, key, r, known_labels)
+            details.update(group_id=group_id, group_title=group_title, subject=subject)
         changes.append((
             org_id, kind, key, action, field, _json(old), _json(new), now, "api_poll", run_id,
-            _json({"label": label} if label else None),
+            _json(details or None),
         ))
 
     for (kind, key), (state, label) in current.items():
         digest = _hash(state)
         prev = previous.get((kind, key))
+        if (
+            kind in INVENTORY_ENTITY_TYPES
+            and state.get("created") is None
+            and prev
+            and isinstance(prev[0], dict)
+            and prev[0].get("created") is not None
+        ):
+            state = dict(state)
+            state["created"] = prev[0]["created"]
+            digest = _hash(state)
         if prev and prev[2] and prev[1] == digest:
             continue
         snapshots.append((org_id, kind, key, now, Jsonb(state), digest, run_id, True))
-        if baseline or kind not in known_kinds:
+        group_id, _, subject = key.partition(":")
+        in_new_group = kind in GROUP_SCOPED_ENTITIES and group_id in new_groups
+        if baseline or (kind not in known_kinds and not in_new_group):
             continue
         if not prev or not prev[2]:
+            if in_new_group:
+                # Everything in a newly created group was added since the previous run.
+                # The owner joins automatically, so that membership is not reported.
+                if kind == "group_member" and subject == new_groups[group_id].get("owner"):
+                    continue
+            elif kind in GROUP_SCOPED_ENTITIES and group_id not in previous_reads.get(kind, ()):
+                continue
+            # Otherwise a group or item counts as created only if it appeared after a
+            # verified complete inventory, or reappeared after a verified deletion.
+            if (
+                kind in INVENTORY_ENTITY_TYPES
+                and not (kind == "group" and key in new_groups)
+                and (not prev or prev[2] is not False)
+            ):
+                baseline_at = inventory_baselines.get(kind)
+                source_created_at = _ts(state.get("created"))
+                if (
+                    baseline_at is None
+                    or source_created_at is None
+                    or source_created_at <= baseline_at
+                ):
+                    continue
             change(kind, key, "created", None, None, state, label)
+            continue
+        if kind in EXISTENCE_ONLY_KINDS:
             continue
         old = prev[0] if isinstance(prev[0], dict) else {}
         for field in sorted(set(old) | set(state)):
+            if kind == "group" and field in GROUP_METADATA_FIELDS and field not in old:
+                continue
+            if kind == "group" and field in GROUP_UNREPORTED_FIELDS:
+                continue
             if old.get(field) != state.get(field):
                 name = key if kind.endswith("_setting") and field == "value" else field
                 change(kind, key, "updated", name, old.get(field), state.get(field), label)
 
+    # OWNED_GROUP_DELETION: without a complete group inventory, a missing group may only
+    # be hidden from the account. A group the account itself owned is different: its
+    # owner always sees it, so if a listing that holds everything the account can see
+    # no longer has it, it was deleted. (The one exception, an administrator moving the
+    # group to another owner and removing this account from it, is documented.)
+    owner_listing_complete = isinstance(r.get("groups"), list) and _evidence(r, "groups")["listing_complete"]
+    reader_username = reader.get("username")
+
+    def owned_group_gone(kind, state):
+        return (
+            kind == "group"
+            and owner_listing_complete
+            and reader_username is not None
+            and isinstance(state, dict)
+            and state.get("owner") == reader_username
+        )
+
     for (kind, key), (state, digest, present) in previous.items():
         if not present or (kind, key) in current:
             continue
-        if kind not in complete and (kind, key.split(":", 1)[0]) not in scopes:
+        if kind in GROUP_SCOPED_ENTITIES:
+            if (kind, key.split(":", 1)[0]) not in scopes:
+                continue
+        elif kind not in complete and not owned_group_gone(kind, state):
             continue
         snapshots.append((org_id, kind, key, now, Jsonb(state), digest, run_id, False))
         if not baseline:
-            label = state.get("title") or state.get("name") if isinstance(state, dict) else None
-            change(kind, key, "deleted", None, state, None, label or key)
+            change(kind, key, "deleted", None, state, None, _removed_label(kind, key, state, r, known_labels))
 
     db.cursor().executemany(
         """insert into entity_snapshots
@@ -950,6 +1417,145 @@ def _track(db, org_id, run_id, r, now):
         changes,
     )
     return baseline, len(changes)
+
+
+def _previous_run_start(db, org_id, run_id):
+    rows = db.execute(
+        """select r.started_at as previous_run_start
+           from report_runs r
+           join report_runs current_run
+             on current_run.run_id = %(run_id)s and current_run.org_id = %(org_id)s
+           where r.org_id = %(org_id)s
+             and r.status = 'succeeded'
+             and r.finished_at is not null
+             and r.finished_at >= r.started_at
+             and r.finished_at < current_run.started_at
+           order by r.finished_at desc, r.started_at desc, r.run_id desc
+           limit 1""",
+        {"run_id": run_id, "org_id": org_id},
+    ).fetchall()
+    return rows[0][0] if rows else None
+
+
+def _previous_inventory_baselines(db, org_id, run_id):
+    rows = db.execute(
+        f"""select distinct on (c.check_name) c.check_name, r.finished_at
+           from collection_checks c
+           join report_runs r on r.run_id = c.run_id and r.org_id = c.org_id
+           join report_runs current_run
+             on current_run.run_id = %(run_id)s and current_run.org_id = %(org_id)s
+           where c.org_id = %(org_id)s
+             and c.check_name in (%(group_check)s, %(item_check)s)
+             and r.status = 'succeeded'
+             and r.finished_at is not null
+             and r.finished_at >= r.started_at
+             and r.finished_at < current_run.started_at
+             and {VERIFIED_INVENTORY_SQL.format(alias="c")}
+           order by c.check_name, r.finished_at desc, r.started_at desc, r.run_id desc""",
+        {
+            "run_id": run_id,
+            "org_id": org_id,
+            "group_check": GROUP_INVENTORY_CHECK,
+            "item_check": ITEM_INVENTORY_CHECK,
+        },
+    ).fetchall()
+    check_to_kind = {
+        GROUP_INVENTORY_CHECK: "group",
+        ITEM_INVENTORY_CHECK: "item",
+    }
+    return {
+        check_to_kind[check_name]: finished_at
+        for check_name, finished_at in rows
+        if check_name in check_to_kind and finished_at is not None
+    }
+
+
+def _previous_group_reads(db, org_id, run_id, reader):
+    rows = db.execute(
+        f"""select distinct complete.kind, complete.group_id
+           from collection_checks c
+           join report_runs r on r.run_id = c.run_id and r.org_id = c.org_id
+           join report_runs current_run
+             on current_run.run_id = %(run_id)s and current_run.org_id = %(org_id)s
+           cross join lateral (
+             select 'group_member' as kind,
+                    jsonb_array_elements_text(
+                      coalesce(c.details->'member_complete_group_ids', '[]'::jsonb)) as group_id
+             union all
+             select 'group_share',
+                    jsonb_array_elements_text(
+                      coalesce(c.details->'content_complete_group_ids', '[]'::jsonb))
+           ) complete
+           where c.org_id = %(org_id)s and c.check_name = %(details_check)s
+             and r.status = 'succeeded'
+             and r.finished_at is not null
+             and r.finished_at >= r.started_at
+             and r.finished_at < current_run.started_at
+             and {SAME_READER_SQL.format(run="r", check="c")}""",
+        dict(reader, run_id=run_id, org_id=org_id, details_check=GROUP_DETAILS_CHECK),
+    ).fetchall()
+    reads = {kind: set() for kind in GROUP_SCOPED_ENTITIES}
+    for kind, group_id in rows:
+        if kind in reads:
+            reads[kind].add(group_id)
+    return reads
+
+
+# Last stored names, read before this run changes the live tables.
+def _known_labels(db, org_id):
+    return {
+        "groups": dict(db.execute(
+            "select group_id, title from groups where org_id = %s", (org_id,)
+        ).fetchall()),
+        "items": dict(db.execute(
+            "select item_id, title from items where org_id = %s", (org_id,)
+        ).fetchall()),
+        "shares": {
+            f"{group_id}:{item_id}": title
+            for group_id, item_id, title in db.execute(
+                """select group_id, item_id, item->>'title' from item_group_shares
+                   where org_id = %s and item->>'title' is not null""",
+                (org_id,),
+            ).fetchall()
+        },
+    }
+
+
+# The group and the member or item a group-scoped event is about, by the names last
+# observed: the group's title from this run's listing, else as last stored; the item's
+# title from this run's group content, else as last stored with the group or alone.
+# The ID stands in when no name was ever observed.
+def _scoped_names(kind, key, r, known_labels):
+    group_id, _, child = key.partition(":")
+    listed = r.get("groups") if isinstance(r.get("groups"), list) else []
+    current_titles = {row.get("id"): row.get("title") for row in listed if isinstance(row, dict)}
+    group_title = current_titles.get(group_id) or (known_labels.get("groups") or {}).get(group_id) or group_id
+    subject = child
+    if kind == "group_share":
+        details = r.get("group_details") if isinstance(r.get("group_details"), dict) else {}
+        read = (details.get("groups") or {}).get(group_id) or {}
+        current_title = ((read.get("item_rows") or {}).get(child) or {}).get("title")
+        subject = (
+            current_title
+            or (known_labels.get("shares") or {}).get(key)
+            or (known_labels.get("items") or {}).get(child)
+            or child
+        )
+    return group_id, group_title, subject
+
+
+# The name a removal or deletion event shows: the entity's own last observed name,
+# never another entity's; the ID when no name was ever observed.
+def _removed_label(kind, key, state, r, known_labels):
+    state = state if isinstance(state, dict) else {}
+    if kind in GROUP_SCOPED_ENTITIES:
+        _, group_title, subject = _scoped_names(kind, key, r, known_labels)
+        return f"{subject} in {group_title}"
+    if kind == "group":
+        return state.get("title") or (known_labels.get("groups") or {}).get(key) or key
+    if kind == "item":
+        return state.get("title") or (known_labels.get("items") or {}).get(key) or key
+    return state.get("title") or state.get("name") or key
 
 
 def finish(db, run_id, status, me, summary, gaps):

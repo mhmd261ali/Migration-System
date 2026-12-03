@@ -40,6 +40,104 @@ export type ChangeRow = {
   detected_at: string
 }
 
+export type ChangeTrackingCategory = 'Items' | 'Groups' | 'Members'
+export type ChangeTrackingInventoryStatus = 'verified' | 'incomplete' | 'unknown'
+
+// What happened, as the API classifies it; the page labels, colours, and filters by it.
+export type GroupChangeKind =
+  | 'groupCreated'
+  | 'groupDeleted'
+  | 'detailsChanged'
+  | 'ownerChanged'
+  | 'memberAdded'
+  | 'memberRemoved'
+  | 'itemAdded'
+  | 'itemRemoved'
+
+export type ChangeTrackingEvent = {
+  eventId: string
+  // group: the group itself; group_member: a member added or removed;
+  // group_share: an item shared with or removed from the group.
+  entityType: 'group' | 'group_member' | 'group_share'
+  entityId: string
+  name: string | null
+  // The group affected, and the member or item when the event is about one of them.
+  groupId: string | null
+  groupName: string | null
+  subjectId: string | null
+  subjectName: string | null
+  changeType: string
+  changeKind: GroupChangeKind
+  changedField: string | null
+  oldValue: unknown
+  newValue: unknown
+  detectedAt: string
+  occurredAt: string | null
+  runId: string
+}
+
+export type ChangeTrackingEventsResponse = {
+  organization: { id: string; name: string }
+  period: { from: string; to: string; timezone: string }
+  events: ChangeTrackingEvent[]
+  pagination: {
+    page: number
+    pageSize: number
+    total: number
+    totalPages: number
+  }
+}
+
+export type ChangeTrackingCheck = {
+  name: string
+  expected: number | null
+  actual: number | null
+  ok: boolean | null
+  checkedAt: string
+  coverage: {
+    sourceTotalBefore: number | null
+    sourceTotalAfter: number | null
+    sourceTotalCapped: boolean | null
+    fullView: boolean | null
+    verifiedComplete: boolean | null
+    successfulGroupCount: number | null
+    failedGroupCount: number | null
+  }
+}
+
+export type ChangeTrackingCoverageGap = {
+  runId: string | null
+  source: string
+  severity: string | null
+  reason: string | null
+  startedAt: string
+  endedAt: string | null
+  resolvedAt: string | null
+}
+
+export type ChangeTrackingRun = {
+  runId: string
+  startedAt: string
+  finishedAt: string | null
+  status: string
+  // Sanitized reasons a failed run recorded; empty for any other run.
+  failureReasons: { section: string; message: string }[]
+  coverageValid: boolean
+  groupInventory: ChangeTrackingInventoryStatus
+  trackingStarted: boolean | null
+  checks: ChangeTrackingCheck[]
+  gaps: Omit<ChangeTrackingCoverageGap, 'runId'>[]
+}
+
+export type ChangeTrackingRunsResponse = {
+  organization: { id: string; name: string }
+  period: { from: string; to: string; timezone: string }
+  runs: ChangeTrackingRun[]
+  nearestBefore: ChangeTrackingRun | null
+  nearestAfter: ChangeTrackingRun | null
+  coverageGaps: ChangeTrackingCoverageGap[]
+}
+
 export type OrgSummary = {
   organization: {
     org_id: string
@@ -57,7 +155,13 @@ export type OrgSummary = {
     finished_at: string | null
     signed_in_username: string | null
     signed_in_role: string | null
-    summary: { full_view?: boolean; changes?: number; gaps?: number; baseline?: boolean } | null
+    summary: {
+      full_view?: boolean
+      changes?: number
+      gaps?: number
+      tracking_started?: boolean
+      inventory_completeness?: { groups?: 'verified' | 'incomplete' | 'unknown'; items?: 'verified' | 'incomplete' | 'unknown' }
+    } | null
     error_details: { section: string; error: string }[] | null
   } | null
   members?: number | null

@@ -181,6 +181,7 @@ app.get('/api/organizations/summary', requireAuth, asyncRoute(async (req, res) =
         `select history_id as id, entity_type, entity_id, action, field_name,
                 old_value, new_value, details_json->>'label' as label, detected_at
          from change_history where org_id = $1
+          and not (entity_type = 'item' and action = 'updated')
          order by detected_at desc limit 8`,
         [id],
       ),
@@ -266,7 +267,9 @@ const detailQueries: Record<string, string> = {
          order by source_name`,
   changes: `select detected_at, entity_type, entity_id, details_json->>'label' as label, action, field_name,
                    old_value, new_value
-            from change_history where org_id = $1 order by detected_at desc limit 500`,
+            from change_history where org_id = $1
+              and not (entity_type = 'item' and action = 'updated')
+            order by detected_at desc limit 500`,
 }
 
 app.get('/api/organizations/details', requireAuth, asyncRoute(async (req, res) => {
@@ -299,6 +302,649 @@ async function findOrg(portal: unknown) {
   )
   return found.rows[0] ?? null
 }
+
+// Change Tracking covers groups only: the group itself, the members added to or
+// removed from it, and the items shared with or removed from it.
+const groupEventTypes = ['group', 'group_member', 'group_share']
+const eventSortColumns: Record<string, string> = {
+  detectedAt: 'detected_at',
+  occurredAt: 'occurred_at',
+  entityType: 'entity_type',
+  entityId: 'entity_id',
+  changeType: 'change_kind',
+  changedField: 'changed_field',
+  name: 'entity_name',
+  groupName: 'group_name',
+}
+// The kinds of group change the page shows and filters by (the change_kind column).
+const groupChangeKinds = [
+  'groupCreated', 'groupDeleted', 'detailsChanged', 'ownerChanged',
+  'memberAdded', 'memberRemoved', 'itemAdded', 'itemRemoved',
+]
+const groupInventoryCheck = 'Groups listed vs ArcGIS group total'
+const groupDetailsCheck = 'Groups whose members and items were read'
+
+// The per-group read evidence a member or item event needs: the list of groups whose
+// member list (or content) the account could read in full.
+const completeGroupReadKey = `case c.entity_type
+                 when 'group_member' then 'member_complete_group_ids'
+                 else 'content_complete_group_ids' end`
+
+// A group inventory check that proves its run listed every group: ArcGIS totals,
+// counted per creation-time partition before and after the listing, matched the
+// listing partition by partition, and the account held the view-all-groups
+// privilege. Checks written before partitioning have no view_basis and never qualify.
+function verifiedInventory(alias: string): string {
+  return `${alias}.ok is true
+           and ${alias}.details->>'verified_complete' = 'true'
+           and ${alias}.details->>'full_view' = 'true'
+           and ${alias}.details->>'view_basis' is not null
+           and ${alias}.expected = ${alias}.actual
+           and ${alias}.expected >= 0`
+}
+
+app.get('/api/organizations/change-tracking/events', requireAuth, asyncRoute(async (req, res) => {
+  const portal = readSingleQueryString(req.query.portal)
+  const from = readSingleQueryString(req.query.from)
+  const to = readSingleQueryString(req.query.to)
+  const timezone = readSingleQueryString(req.query.timezone)
+  if (!portal || !readPortalUrl(portal) || !from || !to || !timezone ||
+      !isValidDate(from) || !isValidDate(to) ||
+      from > to || !(await isValidTimezone(timezone))) {
+    res.status(400).json({ error: 'Valid portal, from/to dates, and timezone are required.' })
+    return
+  }
+
+  const searchValue = req.query.search === undefined ? '' : readSingleQueryString(req.query.search)
+  if (searchValue === null || searchValue.length > 200) {
+    res.status(400).json({ error: 'search must be a string of at most 200 characters.' })
+    return
+  }
+  const runIds = req.query.runs === undefined ? null : readRunIds(req.query.runs)
+  if (runIds === undefined) {
+    res.status(400).json({ error: 'runs must be a comma-separated list of up to 200 run IDs.' })
+    return
+  }
+  const change = req.query.change === undefined ? null : readSingleQueryString(req.query.change)
+  if (change !== null && !groupChangeKinds.includes(change)) {
+    res.status(400).json({ error: `change must be one of ${groupChangeKinds.join(', ')}.` })
+    return
+  }
+  const sort = req.query.sort === undefined ? 'detectedAt' : readSingleQueryString(req.query.sort)
+  const direction = req.query.direction === undefined ? 'desc' : readSingleQueryString(req.query.direction)
+  if (!sort || !Object.hasOwn(eventSortColumns, sort) ||
+      (direction !== 'asc' && direction !== 'desc')) {
+    res.status(400).json({ error: 'Invalid sort or direction.' })
+    return
+  }
+  const page = readPositiveInteger(req.query.page, 1, 1_000_000)
+  const pageSize = readPositiveInteger(req.query.pageSize, 50, 100)
+  if (page === null || pageSize === null || !Number.isSafeInteger((page - 1) * pageSize)) {
+    res.status(400).json({ error: 'page and pageSize must be valid positive integers (pageSize max 100).' })
+    return
+  }
+
+  const org = await findOrg(portal)
+  if (!org) {
+    res.status(404).json({ error: 'Nothing collected for this portal yet.' })
+    return
+  }
+
+  const sortColumn = eventSortColumns[sort]
+  const result = await pool.query<{
+    total_count: string
+    history_id: string | null
+    entity_type: string | null
+    entity_id: string | null
+    entity_name: string | null
+    group_id: string | null
+    group_name: string | null
+    subject_id: string | null
+    subject_name: string | null
+    change_type: string | null
+    change_kind: string | null
+    changed_field: string | null
+    old_value: unknown
+    new_value: unknown
+    detected_at: Date | null
+    occurred_at: Date | null
+    run_id: string | null
+  }>(
+    `with bounds as (
+       select $2::date::timestamp at time zone $4 as start_at,
+              ($3::date + 1)::timestamp at time zone $4 as end_at
+     ),
+     candidates as (
+       select h.history_id, h.entity_type, h.entity_id,
+              coalesce(
+                h.details_json->>'label',
+                case
+                  when h.entity_type = 'group' then g.title
+                  when h.entity_type = 'group_member'
+                    then nullif(concat_ws(' / ', scoped_group.title, split_part(h.entity_id, ':', 2)), '')
+                  when h.entity_type = 'group_share'
+                    then nullif(concat_ws(' / ', scoped_group.title,
+                         coalesce(shared_item.title, split_part(h.entity_id, ':', 2))), '')
+                end,
+                h.entity_id
+              ) as entity_name,
+              case
+                when h.entity_type = 'group' then h.entity_id
+                when h.entity_type in ('group_member', 'group_share') then split_part(h.entity_id, ':', 1)
+              end as group_id,
+              case
+                when h.entity_type = 'group'
+                  then coalesce(h.details_json->>'group_title', h.details_json->>'label', g.title, h.entity_id)
+                when h.entity_type in ('group_member', 'group_share')
+                  then coalesce(h.details_json->>'group_title', scoped_group.title,
+                                split_part(h.entity_id, ':', 1))
+              end as group_name,
+              case
+                when h.entity_type in ('group_member', 'group_share') then split_part(h.entity_id, ':', 2)
+              end as subject_id,
+              case
+                when h.entity_type = 'group_member'
+                  then coalesce(h.details_json->>'subject', split_part(h.entity_id, ':', 2))
+                when h.entity_type = 'group_share'
+                  then coalesce(h.details_json->>'subject', shared_item.title, split_part(h.entity_id, ':', 2))
+              end as subject_name,
+              h.action as change_type, h.field_name as changed_field,
+              case
+                when h.entity_type = 'group' and h.action = 'created' then 'groupCreated'
+                when h.entity_type = 'group' and h.action = 'deleted' then 'groupDeleted'
+                when h.entity_type = 'group' and h.field_name = 'owner' then 'ownerChanged'
+                when h.entity_type = 'group' then 'detailsChanged'
+                when h.entity_type = 'group_member' and h.action = 'created' then 'memberAdded'
+                when h.entity_type = 'group_member' then 'memberRemoved'
+                when h.action = 'created' then 'itemAdded'
+                else 'itemRemoved'
+              end as change_kind,
+              h.old_value, h.new_value, h.detected_at, h.occurred_at,
+              h.run_id, r.started_at as run_started_at, r.finished_at as run_finished_at,
+              r.signed_in_username as run_username, r.signed_in_role as run_role,
+              previous_run.started_at as previous_run_started_at,
+              -- A member or item seen in a group that this run reported as newly
+              -- created was added since the previous run; no earlier read is needed.
+              (h.entity_type in ('group_member', 'group_share') and h.action = 'created' and exists (
+                select 1 from change_history new_group
+                where new_group.org_id = h.org_id and new_group.run_id = h.run_id
+                  and new_group.entity_type = 'group' and new_group.action = 'created'
+                  and new_group.entity_id = split_part(h.entity_id, ':', 1)
+                  and jsonb_typeof(new_group.new_value->'created') = 'number'
+                  and (new_group.new_value->>'created')::numeric between 1 and 253402300799999
+                  and to_timestamp((new_group.new_value->>'created')::double precision / 1000.0)
+                      > previous_run.started_at
+              )) as in_new_group,
+              case
+                when jsonb_typeof(h.new_value->'created') = 'number' then
+                  case
+                    when (h.new_value->>'created')::numeric between 1 and 253402300799999
+                    then to_timestamp((h.new_value->>'created')::double precision / 1000.0)
+                  end
+              end as source_created_at
+       from change_history h
+       join report_runs r on r.run_id = h.run_id and r.org_id = h.org_id
+       cross join bounds b
+       -- The latest successful run before this event's run. A group whose ArcGIS
+       -- creation time is after that run began did not exist then.
+       left join lateral (
+         select pr.started_at
+         from report_runs pr
+         where pr.org_id = h.org_id
+           and pr.status = 'succeeded'
+           and pr.finished_at is not null
+           and pr.finished_at >= pr.started_at
+           and pr.finished_at < r.started_at
+         order by pr.finished_at desc, pr.started_at desc, pr.run_id desc
+         limit 1
+       ) previous_run on true
+       left join groups g
+         on h.entity_type = 'group' and g.org_id = h.org_id and g.group_id = h.entity_id
+       left join groups scoped_group
+         on h.entity_type in ('group_member', 'group_share')
+        and scoped_group.org_id = h.org_id
+        and scoped_group.group_id = split_part(h.entity_id, ':', 1)
+       left join items shared_item
+         on h.entity_type = 'group_share'
+        and shared_item.org_id = h.org_id
+        and shared_item.item_id = split_part(h.entity_id, ':', 2)
+       where h.org_id = $1
+         and h.detected_at >= b.start_at and h.detected_at < b.end_at
+         and h.entity_type = any($5::text[])
+         -- Only the events these runs detected, when specific runs are chosen. The
+         -- evidence rules below still look at every earlier run.
+         and ($10::uuid[] is null or h.run_id = any($10::uuid[]))
+         -- modified changes with every edit; created never changes (ArcGIS only
+         -- returns it at different precisions). Neither is a details change.
+         and not (h.entity_type = 'group' and h.action = 'updated' and h.field_name in ('modified', 'created'))
+         -- A member's role inside a group is not tracked; ownership is a group field.
+         and not (h.entity_type = 'group_member' and h.action = 'updated')
+         and r.status = 'succeeded'
+         and r.finished_at is not null
+         and r.finished_at >= r.started_at
+     ),
+     searched_candidates as (
+       select * from candidates
+       where ($6::text is null or
+         position(lower($6) in lower(concat_ws(
+           ' ', entity_name, group_name, subject_name, entity_id, entity_type, change_type, changed_field
+         ))) > 0)
+         and ($9::text is null or change_kind = $9)
+     ),
+     creation_evidence as (
+       select c.*,
+              baseline.finished_at as baseline_finished_at,
+              prior_transition.action as prior_action,
+              prior_transition.run_id as prior_run_id
+       from searched_candidates c
+       left join lateral (
+         select br.finished_at
+         from report_runs br
+         join collection_checks bc on bc.run_id = br.run_id and bc.org_id = br.org_id
+         where c.change_type = 'created'
+           and c.entity_type = 'group'
+           and br.org_id = $1
+           and br.status = 'succeeded'
+           and br.finished_at is not null
+           and br.finished_at >= br.started_at
+           and br.finished_at < c.run_started_at
+           and bc.check_name = '${groupInventoryCheck}'
+           and ${verifiedInventory('bc')}
+         order by br.finished_at desc, br.started_at desc, br.run_id desc
+         limit 1
+       ) baseline on c.change_type = 'created' and c.entity_type = 'group'
+       left join lateral (
+         select ph.action, ph.run_id
+         from change_history ph
+         join report_runs pr on pr.run_id = ph.run_id and pr.org_id = ph.org_id
+         where c.change_type = 'created'
+           and c.entity_type = 'group'
+           and ph.org_id = $1
+           and ph.entity_type = c.entity_type
+           and ph.entity_id = c.entity_id
+           and ph.action in ('created', 'deleted')
+           and pr.status = 'succeeded'
+           and pr.finished_at is not null
+           and pr.finished_at >= pr.started_at
+           and pr.finished_at < c.run_started_at
+         order by pr.finished_at desc, pr.started_at desc, pr.run_id desc, ph.history_id desc
+         limit 1
+       ) prior_transition on c.change_type = 'created' and c.entity_type = 'group'
+     ),
+     eligible_events as (
+       select c.*
+       from creation_evidence c
+       where (
+         c.entity_type <> 'group'
+         or c.change_type <> 'deleted'
+         or exists (
+           select 1 from collection_checks current_check
+           where current_check.org_id = $1 and current_check.run_id = c.run_id
+             and current_check.check_name = '${groupInventoryCheck}'
+             and ${verifiedInventory('current_check')}
+         )
+         -- A group the run's own account owned, missing from a listing that held
+         -- everything that account can see: its owner always sees it, so it was deleted.
+         or (
+           c.old_value->>'owner' = c.run_username
+           and exists (
+             select 1 from collection_checks owner_check
+             where owner_check.org_id = $1 and owner_check.run_id = c.run_id
+               and owner_check.check_name = '${groupInventoryCheck}'
+               and owner_check.details->>'listing_complete' = 'true'
+           )
+         )
+       )
+       and (
+         c.entity_type <> 'group'
+         or c.change_type <> 'created'
+         or c.source_created_at > c.baseline_finished_at
+         or c.source_created_at > c.previous_run_started_at
+         or (
+           c.prior_action = 'deleted'
+           and exists (
+             select 1 from collection_checks tombstone_check
+             where tombstone_check.org_id = $1 and tombstone_check.run_id = c.prior_run_id
+               and tombstone_check.check_name = '${groupInventoryCheck}'
+               and ${verifiedInventory('tombstone_check')}
+           )
+         )
+       )
+       and (
+         c.entity_type not in ('group_member', 'group_share')
+         or exists (
+           select 1 from collection_checks group_read
+           where group_read.org_id = $1 and group_read.run_id = c.run_id
+             and group_read.check_name = '${groupDetailsCheck}'
+             -- The group was read now; a removal also needs the whole member
+             -- list or content, since a partial read cannot show an absence.
+             and coalesce(
+                   group_read.details->(case when c.change_type = 'deleted'
+                     then ${completeGroupReadKey} else 'successful_group_ids' end),
+                   '[]'::jsonb
+                 ) ? split_part(c.entity_id, ':', 1)
+             -- Member lists and group content depend on who reads them: the
+             -- earlier complete read must be by the same account, role, and group
+             -- view. A member or item of a newly created group needs no earlier read.
+             and (c.in_new_group or exists (
+               select 1 from collection_checks previous_group_read
+               join report_runs previous_group_run
+                 on previous_group_run.run_id = previous_group_read.run_id
+                and previous_group_run.org_id = previous_group_read.org_id
+               where previous_group_read.org_id = $1
+                 and previous_group_read.check_name = '${groupDetailsCheck}'
+                 and coalesce(previous_group_read.details->(${completeGroupReadKey}), '[]'::jsonb)
+                     ? split_part(c.entity_id, ':', 1)
+                 and previous_group_run.status = 'succeeded'
+                 and previous_group_run.finished_at is not null
+                 and previous_group_run.finished_at >= previous_group_run.started_at
+                 and previous_group_run.finished_at < c.run_started_at
+                 and previous_group_run.signed_in_username = c.run_username
+                 and previous_group_run.signed_in_role is not distinct from c.run_role
+                 and (
+                   previous_group_read.details->>'groups_view_all' is null
+                   or group_read.details->>'groups_view_all' is null
+                   or (previous_group_read.details->>'groups_view_all')::boolean
+                      = (group_read.details->>'groups_view_all')::boolean
+                 )
+             ))
+         )
+       )
+     ),
+     total_count as (
+       select count(*)::text as total_count from eligible_events
+     ),
+     page_rows as (
+       select * from eligible_events
+       order by ${sortColumn} ${direction} nulls last, detected_at desc, history_id desc
+       limit $7 offset $8
+     )
+     select total_count.total_count, page_rows.history_id, page_rows.entity_type,
+            page_rows.entity_id, page_rows.entity_name, page_rows.group_id, page_rows.group_name,
+            page_rows.subject_id, page_rows.subject_name, page_rows.change_type, page_rows.change_kind, page_rows.changed_field,
+            page_rows.old_value, page_rows.new_value, page_rows.detected_at, page_rows.occurred_at,
+            page_rows.run_id
+     from total_count left join page_rows on true
+     order by page_rows.${sortColumn} ${direction} nulls last,
+              page_rows.detected_at desc nulls last, page_rows.history_id desc nulls last`,
+    [
+      org.org_id,
+      from,
+      to,
+      timezone,
+      groupEventTypes,
+      searchValue.trim() || null,
+      pageSize,
+      (page - 1) * pageSize,
+      change,
+      runIds,
+    ],
+  )
+
+  const total = Number(result.rows[0]?.total_count ?? 0)
+  if (!Number.isSafeInteger(total)) {
+    throw new Error('Change-tracking event count exceeds the supported integer range.')
+  }
+  const events = result.rows
+    .filter((row) => row.history_id !== null)
+    .map((row) => ({
+      eventId: row.history_id,
+      entityType: row.entity_type,
+      entityId: row.entity_id,
+      name: row.entity_name,
+      groupId: row.group_id,
+      groupName: row.group_name,
+      subjectId: row.subject_id,
+      subjectName: row.subject_name,
+      changeType: row.change_type,
+      changeKind: row.change_kind,
+      changedField: row.changed_field,
+      oldValue: row.old_value,
+      newValue: row.new_value,
+      detectedAt: row.detected_at,
+      occurredAt: row.occurred_at,
+      runId: row.run_id,
+    }))
+  res.json({
+    organization: { id: org.org_id, name: org.name },
+    period: { from, to, timezone },
+    events,
+    pagination: {
+      page,
+      pageSize,
+      total,
+      totalPages: Math.ceil(total / pageSize),
+    },
+  })
+}))
+
+app.get('/api/organizations/change-tracking/runs', requireAuth, asyncRoute(async (req, res) => {
+  const portal = readSingleQueryString(req.query.portal)
+  const from = readSingleQueryString(req.query.from)
+  const to = readSingleQueryString(req.query.to)
+  const timezone = readSingleQueryString(req.query.timezone)
+  if (!portal || !readPortalUrl(portal) || !from || !to || !timezone ||
+      !isValidDate(from) || !isValidDate(to) ||
+      from > to || !(await isValidTimezone(timezone))) {
+    res.status(400).json({ error: 'Valid portal, from/to dates, and timezone are required.' })
+    return
+  }
+
+  const org = await findOrg(portal)
+  if (!org) {
+    res.status(404).json({ error: 'Nothing collected for this portal yet.' })
+    return
+  }
+
+  const runsResult = await pool.query<{
+    run_id: string
+    started_at: Date
+    finished_at: Date | null
+    status: string
+    summary: unknown
+    error_details: unknown
+    relation: 'within' | 'before' | 'after'
+    relation_order: number
+  }>(
+    `with bounds as (
+       select $2::date::timestamp at time zone $4 as start_at,
+              ($3::date + 1)::timestamp at time zone $4 as end_at
+     ),
+     in_period as (
+       select r.run_id, r.started_at, r.finished_at, r.status, r.summary, r.error_details,
+              'within'::text as relation, 1 as relation_order
+       from report_runs r cross join bounds b
+       where r.org_id = $1 and r.started_at < b.end_at
+         and (r.finished_at is null or r.finished_at >= b.start_at)
+     ),
+     before_period as (
+       select r.run_id, r.started_at, r.finished_at, r.status, r.summary, r.error_details,
+              'before'::text as relation, 0 as relation_order
+       from report_runs r cross join bounds b
+       where r.org_id = $1 and r.finished_at < b.start_at
+       order by r.finished_at desc, r.started_at desc, r.run_id desc
+       limit 1
+     ),
+     after_period as (
+       select r.run_id, r.started_at, r.finished_at, r.status, r.summary, r.error_details,
+              'after'::text as relation, 2 as relation_order
+       from report_runs r cross join bounds b
+       where r.org_id = $1 and r.started_at >= b.end_at
+       order by r.started_at, r.finished_at nulls last, r.run_id
+       limit 1
+     ),
+     selected_runs as (
+       select * from in_period
+       union all select * from before_period
+       union all select * from after_period
+     )
+     select run_id::text, started_at, finished_at, status, summary, error_details, relation, relation_order
+     from selected_runs
+     order by relation_order, started_at, run_id`,
+    [org.org_id, from, to, timezone],
+  )
+
+  const runIds = runsResult.rows.map((run) => run.run_id)
+  const [checksResult, gapsResult] = await Promise.all([
+    runIds.length
+      ? pool.query<{
+          run_id: string
+          check_name: string
+          expected: number | null
+          actual: number | null
+          ok: boolean | null
+          checked_at: Date
+          source_total_before: string | null
+          source_total_after: string | null
+          source_total_capped: string | null
+          full_view: string | null
+          view_basis: string | null
+          verified_complete: string | null
+          evidence_status: string | null
+          successful_group_count: number | null
+          failed_group_count: number | null
+        }>(
+          `select run_id::text, check_name, expected, actual, ok, checked_at,
+                  details->>'source_total_before' as source_total_before,
+                  details->>'source_total_after' as source_total_after,
+                  details->>'source_total_capped' as source_total_capped,
+                  details->>'full_view' as full_view,
+                  details->>'view_basis' as view_basis,
+                  details->>'verified_complete' as verified_complete,
+                  details->>'status' as evidence_status,
+                  case when jsonb_typeof(details->'successful_group_ids') = 'array'
+                    then jsonb_array_length(details->'successful_group_ids') end as successful_group_count,
+                  case when jsonb_typeof(details->'failed') = 'array'
+                    then jsonb_array_length(details->'failed') end as failed_group_count
+           from collection_checks
+           where org_id = $1 and run_id = any($2::uuid[])
+             and check_name = any($3::text[])
+           order by checked_at, check_name`,
+          [org.org_id, runIds, [groupInventoryCheck, groupDetailsCheck]],
+        )
+      : Promise.resolve({ rows: [] }),
+    pool.query<{
+      run_id: string | null
+      source_name: string
+      severity: string | null
+      reason: string | null
+      gap_start: Date
+      gap_end: Date | null
+      resolved_at: Date | null
+    }>(
+      `with bounds as (
+         select $3::date::timestamp at time zone $5 as start_at,
+                ($4::date + 1)::timestamp at time zone $5 as end_at
+       )
+       select gaps.run_id::text, gaps.source_name, gaps.severity, gaps.reason,
+              gaps.gap_start, gaps.gap_end, gaps.resolved_at
+       from audit_coverage_gaps gaps cross join bounds b
+       where gaps.org_id = $1
+         and (
+           gaps.run_id = any($2::uuid[])
+           or (
+             gaps.gap_start < b.end_at
+             and coalesce(gaps.gap_end, 'infinity'::timestamptz) >= b.start_at
+           )
+         )
+       order by gaps.gap_start, gaps.source_name`,
+      [org.org_id, runIds, from, to, timezone],
+    ),
+  ])
+
+  const checksByRun = new Map<string, typeof checksResult.rows>()
+  for (const check of checksResult.rows) {
+    const checks = checksByRun.get(check.run_id) ?? []
+    checks.push(check)
+    checksByRun.set(check.run_id, checks)
+  }
+  const gapsByRun = new Map<string, typeof gapsResult.rows>()
+  for (const gap of gapsResult.rows) {
+    if (!gap.run_id) continue
+    const gaps = gapsByRun.get(gap.run_id) ?? []
+    gaps.push(gap)
+    gapsByRun.set(gap.run_id, gaps)
+  }
+
+  const formatRun = (run: typeof runsResult.rows[number]) => {
+    const summary = readRecord(run.summary)
+    const checks = checksByRun.get(run.run_id) ?? []
+    const coverageValid = run.status === 'succeeded' && run.finished_at !== null &&
+      run.finished_at.getTime() >= run.started_at.getTime()
+    const groupInventoryStatus = () => {
+      if (!coverageValid) return 'unknown'
+      const summaryValue = readRecord(summary?.inventory_completeness)?.groups
+      if (summaryValue === 'verified' || summaryValue === 'incomplete' || summaryValue === 'unknown') {
+        return summaryValue
+      }
+      const check = checks.find((candidate) => candidate.check_name === groupInventoryCheck)
+      if (!check) return 'unknown'
+      // The same rule the events query uses (verifiedInventory).
+      if (
+        check.ok === true && check.verified_complete === 'true' && check.full_view === 'true' &&
+        check.view_basis !== null && check.expected !== null && check.expected === check.actual &&
+        check.expected >= 0
+      ) return 'verified'
+      if (check.evidence_status === 'incomplete') return 'incomplete'
+      return 'unknown'
+    }
+    return {
+      runId: run.run_id,
+      startedAt: run.started_at,
+      finishedAt: run.finished_at,
+      status: run.status,
+      // Why a run failed, as the collector recorded it. Succeeded runs report
+      // their blocked sections as coverage gaps instead.
+      failureReasons: run.status === 'failed' ? readFailureReasons(run.error_details) : [],
+      coverageValid,
+      groupInventory: groupInventoryStatus(),
+      trackingStarted: coverageValid && typeof summary?.tracking_started === 'boolean'
+        ? summary.tracking_started
+        : null,
+      checks: checks.map((check) => ({
+        name: check.check_name,
+        expected: check.expected,
+        actual: check.actual,
+        ok: check.ok,
+        checkedAt: check.checked_at,
+        coverage: {
+          sourceTotalBefore: readInteger(check.source_total_before),
+          sourceTotalAfter: readInteger(check.source_total_after),
+          sourceTotalCapped: readBoolean(check.source_total_capped),
+          fullView: readBoolean(check.full_view),
+          verifiedComplete: readBoolean(check.verified_complete),
+          successfulGroupCount: check.successful_group_count,
+          failedGroupCount: check.failed_group_count,
+        },
+      })),
+      gaps: (gapsByRun.get(run.run_id) ?? []).map((gap) => ({
+        source: gap.source_name,
+        severity: gap.severity,
+        reason: gap.reason,
+        startedAt: gap.gap_start,
+        endedAt: gap.gap_end,
+        resolvedAt: gap.resolved_at,
+      })),
+    }
+  }
+  const allRuns = runsResult.rows.map(formatRun)
+  res.json({
+    organization: { id: org.org_id, name: org.name },
+    period: { from, to, timezone },
+    runs: allRuns.filter((_run, index) => runsResult.rows[index].relation === 'within'),
+    nearestBefore: allRuns.find((_run, index) => runsResult.rows[index].relation === 'before') ?? null,
+    nearestAfter: allRuns.find((_run, index) => runsResult.rows[index].relation === 'after') ?? null,
+    coverageGaps: gapsResult.rows.map((gap) => ({
+      runId: gap.run_id,
+      source: gap.source_name,
+      severity: gap.severity,
+      reason: gap.reason,
+      startedAt: gap.gap_start,
+      endedAt: gap.gap_end,
+      resolvedAt: gap.resolved_at,
+    })),
+  })
+}))
 
 app.get('/api/organizations/analysis', requireAuth, asyncRoute(async (req, res) => {
   const org = await findOrg(req.query.portal)
@@ -1211,6 +1857,118 @@ function readPortalUrl(value: unknown) {
   } catch {
     return null
   }
+}
+
+// The runs to show events from: null for every run, undefined if the value is invalid.
+function readRunIds(value: unknown): string[] | null | undefined {
+  const text = readSingleQueryString(value)
+  if (text === null) return undefined
+  const ids = [...new Set(text.split(',').map((id) => id.trim().toLowerCase()).filter(Boolean))]
+  if (!ids.length || ids.length > 200 ||
+      ids.some((id) => !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(id))) {
+    return undefined
+  }
+  return ids
+}
+
+function readSingleQueryString(value: unknown): string | null {
+  return typeof value === 'string' ? value.trim() : null
+}
+
+function readPositiveInteger(value: unknown, fallback: number, maximum: number): number | null {
+  if (value === undefined) return fallback
+  if (typeof value !== 'string' || !/^[1-9]\d*$/.test(value)) return null
+  const parsed = Number(value)
+  return Number.isSafeInteger(parsed) && parsed <= maximum ? parsed : null
+}
+
+function isValidDate(value: string): boolean {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(value) || value.startsWith('0000-')) return false
+  const parsed = new Date(`${value}T00:00:00.000Z`)
+  return !Number.isNaN(parsed.getTime()) && parsed.toISOString().slice(0, 10) === value
+}
+
+// Postgres reads a bare offset such as "+05:00" with the POSIX sign (five hours
+// *behind* UTC), while Intl reads it as ahead, so the same value would mean two
+// different days. Only named zones that both Postgres and Intl know are accepted.
+let postgresTimezoneNames: Promise<Set<string>> | null = null
+
+function loadPostgresTimezoneNames(): Promise<Set<string>> {
+  postgresTimezoneNames ??= pool
+    .query<{ name: string }>('select name from pg_timezone_names')
+    .then((result) => new Set(result.rows.map((row) => row.name)))
+    .catch((error: unknown) => {
+      postgresTimezoneNames = null
+      throw error
+    })
+  return postgresTimezoneNames
+}
+
+async function isValidTimezone(value: string): Promise<boolean> {
+  if (value.length > 64 || !/^[A-Za-z][A-Za-z0-9_+-]*(?:\/[A-Za-z0-9_+-]+)*$/.test(value)) return false
+  try {
+    new Intl.DateTimeFormat('en-US', { timeZone: value }).format(new Date(0))
+  } catch {
+    return false
+  }
+  return (await loadPostgresTimezoneNames()).has(value)
+}
+
+// A failed run's recorded errors, made safe to show: a Python traceback is reduced
+// to its exception line, file-system paths and tokens are removed, and each
+// message is shortened. Repeated messages are shown once.
+function readFailureReasons(value: unknown): { section: string; message: string }[] {
+  if (!Array.isArray(value)) return []
+  const reasons: { section: string; message: string }[] = []
+  const seen = new Set<string>()
+  for (const entry of value.slice(0, 20)) {
+    const record = readRecord(entry)
+    const message = sanitizeFailureMessage(record?.error)
+    if (!message) continue
+    const section = typeof record?.section === 'string' && /^[\w.:-]{1,100}$/.test(record.section)
+      ? record.section
+      : 'collection'
+    const key = `${section}\u0000${message}`
+    if (seen.has(key)) continue
+    seen.add(key)
+    reasons.push({ section, message })
+  }
+  return reasons
+}
+
+function sanitizeFailureMessage(value: unknown): string | null {
+  if (typeof value !== 'string') return null
+  const lines = value.split(/\r\n|\r|\n/).map((line) => line.trim()).filter(Boolean)
+    .filter((line) => !/^Traceback \(most recent call last\)/.test(line) && !/^File "/.test(line))
+  const exception = lines.filter((line) => /^[A-Za-z_][\w.]*(?:Error|Exception|Exit|Interrupt)\b/.test(line)).pop()
+  const text = (exception ?? lines.join(' '))
+    .replace(/(token|password|secret|key)=[^\s&'"]+/gi, '$1=[removed]')
+    .replace(/\b[A-Za-z]:\\[^\s'"]*/g, '[path]')
+    .replace(/(^|[\s'"(=])\/(?:[\w.-]+\/)+[\w.-]*/g, '$1[path]')
+    .replace(/\s+/g, ' ')
+    .trim()
+  if (!text) return null
+  return text.length > 300 ? `${text.slice(0, 297)}...` : text
+}
+
+function readRecord(value: unknown): Record<string, unknown> | null {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+    ? value as Record<string, unknown>
+    : null
+}
+
+function readInteger(value: unknown): number | null {
+  if (typeof value === 'number') return Number.isSafeInteger(value) ? value : null
+  if (typeof value !== 'string' || !/^-?\d+$/.test(value)) return null
+  const parsed = Number(value)
+  return Number.isSafeInteger(parsed) ? parsed : null
+}
+
+function readBoolean(value: unknown): boolean | null {
+  if (typeof value === 'boolean') return value
+  if (value === 'true') return true
+  if (value === 'false') return false
+  return null
 }
 
 function readEditChanges(value: unknown): EditItemChanges | null {
